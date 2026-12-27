@@ -60,6 +60,16 @@ public:
         tabs_.push_back(Tab{std::move(path), {}, {}});
         active_ = tabs_.size() - 1;
     }
+    // Brings a folder forward. The active tab wins if it already shows the folder, then any
+    // other tab that does. Otherwise a new tab opens.
+    bool show(Path path) {
+        if (path.empty()) return false;
+        if (tabs_[active_].path == path) return true;
+        for (std::size_t i = 0; i < tabs_.size(); i++)
+            if (tabs_[i].path == path) return select(i);
+        open(std::move(path));
+        return true;
+    }
     bool close(std::size_t i) {
         if (i >= tabs_.size() || tabs_.size() == 1) return false;
         closed_.push_back(std::move(tabs_[i]));

@@ -4,7 +4,7 @@
 
 # Leaf 0.1 for macOS
 
-Leaf is a single-window folder browser with a horizontal tab strip and bookmarks bar. Start it independently or build it with an optional **Open in Leaf** command for Finder. Either way, Finder stays in charge of ordinary folder opens.
+Leaf is a single-window folder browser with a horizontal tab strip and bookmarks bar. Start it independently or build it with an optional **Open in Leaf** command for Finder. Either way, Finder stays in charge of ordinary folder opens unless you choose otherwise.
 
 ![Leaf showing a Documents folder with three tabs and a bookmarks bar](docs/images/leaf-light.png)
 
@@ -64,6 +64,43 @@ If the service is missing, check **System Settings → Keyboard → Keyboard Sho
 
 Uncheck the service there to hide it, or quit Leaf, rebuild with `bash build.sh --standalone` and replace the installed copy with the resulting bundle. The standalone build omits the service declaration. Neither mode replaces Finder or intercepts double-clicks.
 
+## Send folders to Leaf
+
+Leaf accepts folders that macOS hands to it. This works in both builds without any setup.
+
+- Drop a folder on Leaf's Dock icon, or choose **Open With → Leaf** for a folder in Finder.
+- In Terminal run `open -a Leaf ~/Downloads`.
+
+A folder opens in a tab. If a tab already shows it, that tab comes forward instead. A file is never launched this way. Leaf opens its folder and selects the file.
+
+### Make Leaf the default for folders
+
+macOS has no official setting for this. Two hidden settings, also used by other file managers, send folder requests to Leaf. They are undocumented and may change with a macOS update. Install Leaf in Applications first, then run
+
+```bash
+defaults write -g NSFileViewer -string local.leaf.browser
+defaults write com.apple.LaunchServices/com.apple.launchservices.secure LSHandlers -array-add '{LSHandlerContentType="public.folder";LSHandlerRoleAll="local.leaf.browser";}'
+```
+
+Log out and back in. Afterwards **Show in Finder** in other apps, and folders opened from other apps or with `open` in Terminal, should arrive in Leaf. A revealed file is selected in its folder. A revealed folder is opened.
+
+Finder keeps the Desktop, its Dock icon, the Trash, folders you double-click inside Finder windows and the Open and Save dialogs. **Show in Finder** inside Leaf still goes to Finder.
+
+The first setting was checked on macOS 27 for a single test tool. The second has not been tried here.
+
+To undo both, run the following and log out and back in.
+
+```bash
+defaults delete -g NSFileViewer
+python3 - <<'PY'
+import plistlib, subprocess
+domain = "com.apple.LaunchServices/com.apple.launchservices.secure"
+prefs = plistlib.loads(subprocess.run(["defaults", "export", domain, "-"], capture_output=True, check=True).stdout)
+prefs["LSHandlers"] = [h for h in prefs.get("LSHandlers", []) if h.get("LSHandlerContentType") != "public.folder"]
+subprocess.run(["defaults", "import", domain, "-"], input=plistlib.dumps(prefs), check=True)
+PY
+```
+
 ## Pictures
 
 Dark appearance, sorted by date:
@@ -103,6 +140,7 @@ This is a source prototype for local testing. The portable C++ tests run on Linu
 | Open or bookmark a folder by dragging | Drop it on the tab strip beside the tabs, or on the bookmarks bar |
 | Drag items out | Drag rows to Finder or another app. Files dragged in from Finder work the same way |
 | Open one or more folders in tabs | ⌘O |
+| Open a folder from outside Leaf | Drop it on Leaf's Dock icon or run `open -a Leaf` with the folder. See [Send folders to Leaf](#send-folders-to-leaf) |
 | Go back / forward / up | ⌘[ or Backspace / ⌘] / ⌘↑. Double-clicking empty space below the list also goes up |
 | Enter a folder path | ⌘L then Return. Try ~/Downloads or /Volumes |
 | Add or remove current folder | ⌘D or the star |
@@ -128,7 +166,7 @@ This is a source prototype for local testing. The portable C++ tests run on Linu
 - Connect SMB shares in Finder first. Browse them through /Volumes. The filter searches the current listing only.
 - The list follows the folder on screen. Items added, removed or renamed elsewhere appear within a moment, and the selection, filter and scroll position stay put. Changes made on a network share by another computer may not be reported. Reload with ⌘R to see them.
 - Tabs shrink as more open and the strip scrolls once they reach their minimum width. Dates and sizes follow your macOS language and region settings.
-- Tab pinning, dragging a tab out into its own window, nested bookmarks, automatic interception of opens and a Windows interface are outside this first prototype.
+- Tab pinning, dragging a tab out into its own window, nested bookmarks and a Windows interface are outside this first prototype. Leaf takes over folder opens only if you change the system settings described above.
 
 ## Verification on a Mac
 

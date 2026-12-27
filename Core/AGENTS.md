@@ -8,6 +8,7 @@ Read the [project guide](../AGENTS.md) first. Work from the project root. The mo
 | --- | --- | --- |
 | Folder history | `Tab::navigate`, `Tab::step` | Visit A, then B, go back to A and navigate to C. Forward must no longer reach B. |
 | Tab selection | `Session::open`, `select`, `close` | Close a tab left of the active one. The same folder should remain active. |
+| Bring a folder forward | `Session::show` | Show a folder that two tabs display. The active one wins, then the first other match. An unknown folder opens a new tab. |
 | Duplicate | `Session::duplicate` | Navigate a tab, duplicate it and go back in the copy. The original must keep its location. |
 | Reorder | `Session::move` | Move a tab left of the active one to its right. The same folder must stay active. |
 | Reopen | `Session::reopen` | Close two tabs and recover the most recently closed one with its own history. |
@@ -20,6 +21,7 @@ Read the [project guide](../AGENTS.md) first. Work from the project root. The mo
 
 - Call `restore` before `current`. Supply a nonempty fallback. After restore, at least one tab exists and the active index is valid.
 - Opening a new tab selects it. Closing the active tab selects its right neighbor if available, otherwise its left neighbor. The model refuses the final close. AppKit decides when to close the window.
+- Showing a folder never creates a second tab for a location that is already on screen in some tab. A location that only sits in a tab's history does not count.
 - Duplicating copies a tab with its history, inserts the copy to the right of the original and selects it.
 - Moving a tab keeps its history and keeps the previously active tab active. The Mac layer selects the dragged tab afterwards.
 - Each tab owns separate Back and Forward lists. Ignore empty destinations and repeated visits to the current location. Keep up to 200 previous locations per tab and 30 closed tabs per session.

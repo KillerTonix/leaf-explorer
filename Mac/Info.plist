@@ -18,6 +18,15 @@
   <key>NSDownloadsFolderUsageDescription</key><string>Leaf needs permission to list files in Downloads folders you open.</string>
   <key>NSNetworkVolumesUsageDescription</key><string>Leaf needs permission to browse folders on mounted network drives.</string>
   <key>NSRemovableVolumesUsageDescription</key><string>Leaf needs permission to browse folders on external drives.</string>
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key><string>Folder</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key><array><string>public.folder</string></array>
+    </dict>
+  </array>
   <key>NSServices</key>
   <array>
     <dict>

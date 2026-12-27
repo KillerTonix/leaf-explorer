@@ -1,6 +1,6 @@
 # Working on Leaf
 
-Leaf is a macOS folder browser with a portable C++17 session model. It opens independently by default. The optional Finder service opens selected folders in tabs. Normal Finder double-clicks stay unchanged.
+Leaf is a macOS folder browser with a portable C++17 session model. It opens independently by default. The optional Finder service opens selected folders in tabs. Leaf also accepts folders that macOS hands to it. It becomes the default for folders only through system settings the user changes. Normal Finder double-clicks stay unchanged.
 
 ## Choose the workflow
 

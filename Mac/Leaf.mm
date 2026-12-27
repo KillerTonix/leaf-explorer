@@ -507,6 +507,7 @@ static NSArray<NSDictionary *> *listFolder(NSString *p, BOOL hidden, NSError **e
     NSUInteger watchDepth;          // Path components of the watched folder, symlinks resolved.
     BOOL loaded;                    // The folder on screen has a listing.
     BOOL checking, stale;           // A recheck is running. Another change arrived meanwhile.
+    NSMutableArray<NSArray<NSURL *> *> *waiting; // Items handed over before the window existed.
 }
 - (void)refresh;
 - (void)openRow:(NSInteger)row inTab:(BOOL)newTab;
@@ -777,6 +778,14 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
     [window setFrameAutosaveName:@"LeafBrowser"];
 }
 
+// Show in Finder must reach Finder even when Leaf is set as the file viewer. A launch argument
+// outranks the system-wide setting.
+- (void)applicationWillFinishLaunching:(NSNotification *)notification {
+    NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
+    NSMutableDictionary *launch = [[prefs volatileDomainForName:NSArgumentDomain] mutableCopy] ?: [NSMutableDictionary dictionary];
+    launch[@"NSFileViewer"] = @"com.apple.finder";
+    [prefs setVolatileDomain:launch forName:NSArgumentDomain];
+}
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
     NSArray *marks = [prefs arrayForKey:@"bookmarks"] ?: @[NSHomeDirectory(),
@@ -807,7 +816,41 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
         [NSApp setServicesProvider:self];
         NSUpdateDynamicServices();
     }
+    NSArray<NSArray *> *held = waiting;
+    waiting = nil;
+    for (NSArray<NSURL *> *each in held) [self take:each];
 }
+// Items handed over by macOS: the open command, a folder dropped on the Dock icon, Open With,
+// or another app's Show in Finder once Leaf is set as the file viewer. A folder opens in a
+// tab, reusing one that already shows it. A file is never launched from here. Its folder
+// opens and the file is selected.
+- (void)take:(NSArray<NSURL *> *)urls {
+    if (!window) {
+        if (!waiting) waiting = [NSMutableArray array];
+        [waiting addObject:urls];
+        return;
+    }
+    NSString *shown = nil;
+    NSMutableSet<NSString *> *names = [NSMutableSet set];
+    for (NSURL *url in urls) {
+        if (!url.isFileURL) continue;
+        NSString *path = url.path;
+        if (!path.length || !present(path)) continue;
+        BOOL inside = isFolder(path);
+        NSString *folder = inside ? path : path.stringByDeletingLastPathComponent;
+        if (!session.show(pathOf(folder))) continue;
+        if (![folder isEqual:shown]) [names removeAllObjects];
+        shown = folder;
+        if (!inside) [names addObject:path.lastPathComponent];
+    }
+    if (shown) {
+        pending = names.count ? names : nil;
+        [self refresh];
+    }
+    [window makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+}
+- (void)application:(NSApplication *)app openURLs:(NSArray<NSURL *> *)urls { [self take:urls]; }
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { return YES; }
 - (void)save {
     NSMutableArray *open = [NSMutableArray array], *marks = [NSMutableArray array];

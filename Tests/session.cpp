@@ -90,6 +90,23 @@ int main() {
     assert(leaf::variant(".env", false, true, 1) == ".env copy");
     assert(leaf::variant("Արխիվ.zip", false, true, 1) == "Արխիվ copy.zip");
     assert(leaf::variant("untitled folder", true, false, 1) == "untitled folder 2");
+    {
+        // A folder handed over by the system reuses a tab that already shows it.
+        leaf::Session shown;
+        shown.restore({"/a", "/b", "/a"}, 2, {}, "/home");
+        bool reused = shown.show("/a");
+        assert(reused && shown.tabs().size() == 3 && shown.active() == 2);
+        reused = shown.show("/b");
+        assert(reused && shown.tabs().size() == 3 && shown.active() == 1);
+        bool added = shown.show("/c");
+        assert(added && shown.tabs().size() == 4 && shown.active() == 3 && shown.current().path == "/c");
+        bool empty = shown.show("");
+        assert(!empty && shown.tabs().size() == 4 && shown.active() == 3);
+        // Only the folder on screen counts. One left behind in a tab's history does not.
+        shown.current().navigate("/d");
+        added = shown.show("/c");
+        assert(added && shown.tabs().size() == 5 && shown.active() == 4);
+    }
     std::mt19937 rng(19);
     for (int n = 0; n < 30000; ++n) {
         auto i = rng() % (s.tabs().size()+1);
