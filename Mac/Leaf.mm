@@ -1,6 +1,7 @@
 // Leaf for macOS. AppKit owns all UI and file access. Session owns navigation.
 #import <Cocoa/Cocoa.h>
 #import <Quartz/Quartz.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include "../Core/Session.hpp"
 #include "../Core/Names.hpp"
 #include <atomic>
@@ -19,6 +20,21 @@ static NSImage *symbol(NSString *name, NSString *label, CGFloat size) {
         [NSImageSymbolConfiguration configurationWithPointSize:size weight:NSFontWeightRegular];
     return [[NSImage imageWithSystemSymbolName:name accessibilityDescription:label]
         imageWithSymbolConfiguration:shape];
+}
+// The icon for a file row. An ordinary file takes the icon of its type, which needs no disk
+// access and so stays quick on network shares. An application or other package shows its own.
+static NSImage *fileIcon(NSDictionary *item) {
+    static NSCache<NSString *, NSImage *> *byType;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ byType = [NSCache new]; });
+    if ([item[@"own"] boolValue]) return [NSWorkspace.sharedWorkspace iconForFile:[item[@"URL"] path]];
+    NSString *kind = [item[@"type"] length] ? item[@"type"] : UTTypeData.identifier;
+    NSImage *icon = [byType objectForKey:kind];
+    if (!icon) {
+        icon = [NSWorkspace.sharedWorkspace iconForContentType:[UTType typeWithIdentifier:kind] ?: UTTypeData];
+        [byType setObject:icon forKey:kind];
+    }
+    return icon;
 }
 static std::vector<leaf::Path> paths(NSArray *array) {
     std::vector<leaf::Path> result;
@@ -117,7 +133,7 @@ static NSArray<NSDictionary *> *listFolder(NSString *p, BOOL hidden, NSError **e
     NSDirectoryEnumerationOptions opts = hidden ? (NSDirectoryEnumerationOptions)0 :
                                                   NSDirectoryEnumerationSkipsHiddenFiles;
     NSArray *keys = @[NSURLIsDirectoryKey, NSURLIsPackageKey, NSURLFileSizeKey,
-                      NSURLContentModificationDateKey, NSURLIsSymbolicLinkKey];
+                      NSURLContentModificationDateKey, NSURLIsSymbolicLinkKey, NSURLContentTypeKey];
     NSURL *folder = [NSURL fileURLWithPath:p isDirectory:YES];
     NSArray *items = [NSFileManager.defaultManager contentsOfDirectoryAtURL:folder
               includingPropertiesForKeys:keys options:opts error:error];
@@ -134,7 +150,10 @@ static NSArray<NSDictionary *> *listFolder(NSString *p, BOOL hidden, NSError **e
             NSDate *date = props[NSURLContentModificationDateKey];
             if (![date isKindOfClass:NSDate.class]) date = nil;
             NSNumber *bytes = numeric(props[NSURLFileSizeKey]);
+            UTType *type = props[NSURLContentTypeKey];
+            if (![type isKindOfClass:UTType.class]) type = nil;
             [rows addObject:@{@"URL":url, @"Name":url.lastPathComponent, @"dir":@(directory),
+                @"type":type.identifier ?: @"", @"own":@(numeric(props[NSURLIsPackageKey]).boolValue),
                 @"when":date ?: NSDate.distantPast, @"bytes":bytes ?: @0,
                 @"Modified":date ? [NSDateFormatter localizedStringFromDate:date
                              dateStyle:NSDateFormatterMediumStyle timeStyle:NSDateFormatterShortStyle] : @"—",
@@ -450,7 +469,9 @@ static NSArray<NSDictionary *> *listFolder(NSString *p, BOOL hidden, NSError **e
 @interface FileTable : NSTableView
 @property (copy) void (^middleClick)(NSInteger);
 @end
-@implementation FileTable
+@implementation FileTable {
+    NSTimeInterval typed; // When the last letter of a typed name arrived.
+}
 - (void)otherMouseDown:(NSEvent *)event {
     NSInteger row = [self rowAtPoint:[self convertPoint:event.locationInWindow fromView:nil]];
     if (event.buttonNumber == 2 && row >= 0 && self.middleClick) self.middleClick(row);
@@ -475,8 +496,14 @@ static NSArray<NSDictionary *> *listFolder(NSString *p, BOOL hidden, NSError **e
         [NSApp sendAction:@selector(openSelection:) to:self.target from:self];
     // Backspace alone goes back, as in a browser. With Command it is Move to Trash.
     else if (event.keyCode == 51 && !held) [NSApp sendAction:@selector(back:) to:self.target from:self];
-    else if (event.keyCode == 49 && !held) [NSApp sendAction:@selector(quickLook:) to:self.target from:self];
-    else [super keyDown:event];
+    // Space opens Quick Look, unless it is part of a name being typed.
+    else if (event.keyCode == 49 && !held && event.timestamp - typed > 1)
+        [NSApp sendAction:@selector(quickLook:) to:self.target from:self];
+    else {
+        unichar key = event.characters.length ? [event.characters characterAtIndex:0] : 0;
+        if (!held && key >= ' ' && key != 0x7f && (key < 0xF700 || key > 0xF8FF)) typed = event.timestamp;
+        [super keyDown:event];
+    }
 }
 @end
 
@@ -1096,6 +1123,10 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
     return YES;
 }
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)view { return visible.count; }
+// Typing selects the next row whose name starts with the typed letters.
+- (NSString *)tableView:(NSTableView *)view typeSelectStringForTableColumn:(NSTableColumn *)column row:(NSInteger)row {
+    return [column.identifier isEqual:@"Name"] && (NSUInteger)row < visible.count ? visible[row][@"Name"] : nil;
+}
 // A click on a column header sorts by it. A second click reverses the order. Names start
 // ascending. Dates and sizes start with the newest and the largest.
 - (void)tableView:(NSTableView *)view didClickTableColumn:(NSTableColumn *)column {
@@ -1191,8 +1222,8 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
     cell.alphaValue = [self cutPending] && [cutPaths containsObject:[item[@"URL"] path]] ? 0.45 : 1;
     if (first) {
         BOOL dir = [item[@"dir"] boolValue];
-        cell.imageView.image = symbol(dir ? @"folder.fill" : @"doc", dir ? @"Folder" : @"File", 16);
-        cell.imageView.contentTintColor = dir ? accentColor() : NSColor.secondaryLabelColor;
+        cell.imageView.image = dir ? symbol(@"folder.fill", @"Folder", 16) : fileIcon(item);
+        cell.imageView.contentTintColor = dir ? accentColor() : nil;
     }
     return cell;
 }
@@ -1213,6 +1244,66 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
     else if (!newTab && ![NSWorkspace.sharedWorkspace openURL:url]) {
         status.stringValue = @"The selected item could not be opened.";
     }
+}
+// Open With lists the apps that can open an item. The usual one comes first, the rest follow
+// by name and Other… picks any application. Leaf itself is left out.
+- (NSMenu *)appsFor:(NSURL *)url {
+    NSWorkspace *space = NSWorkspace.sharedWorkspace;
+    NSMutableArray<NSURL *> *apps = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet setWithObject:NSBundle.mainBundle.bundleIdentifier ?: @""];
+    auto name = [](NSURL *app) {
+        NSString *shown = [NSFileManager.defaultManager displayNameAtPath:app.path];
+        return [shown.pathExtension isEqual:@"app"] ? shown.stringByDeletingPathExtension : shown;
+    };
+    auto note = [&](NSURL *app) {
+        NSString *ident = [NSBundle bundleWithURL:app].bundleIdentifier ?: app.path;
+        if ([seen containsObject:ident]) return;
+        [seen addObject:ident];
+        [apps addObject:app];
+    };
+    NSURL *usual = [space URLForApplicationToOpenURL:url];
+    if (usual) note(usual);
+    BOOL marked = apps.count > 0;
+    for (NSURL *app in [[space URLsForApplicationsToOpenURL:url] sortedArrayUsingComparator:
+            ^NSComparisonResult(NSURL *a, NSURL *b) { return [name(a) localizedStandardCompare:name(b)]; }]) note(app);
+    NSMenu *menu = [NSMenu new];
+    menu.autoenablesItems = NO;
+    for (NSUInteger i = 0; i < apps.count; i++) {
+        BOOL first = marked && i == 0;
+        NSMenuItem *entry = command(menu, first ? [name(apps[i]) stringByAppendingString:@" (default)"] : name(apps[i]),
+                                    self, @selector(openWith:), @"");
+        entry.representedObject = @{@"url":url, @"app":apps[i]};
+        NSImage *icon = [[space iconForFile:apps[i].path] copy];
+        icon.size = NSMakeSize(16, 16);
+        entry.image = icon;
+        if (first && apps.count > 1) [menu addItem:NSMenuItem.separatorItem];
+    }
+    if (apps.count) [menu addItem:NSMenuItem.separatorItem];
+    command(menu, @"Other…", self, @selector(openWith:), @"").representedObject = @{@"url":url};
+    return menu;
+}
+- (void)openWith:(NSMenuItem *)sender {
+    NSDictionary *choice = sender.representedObject;
+    NSURL *url = choice[@"url"];
+    if (choice[@"app"]) { [self open:url with:choice[@"app"]]; return; }
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.directoryURL = [NSURL fileURLWithPath:@"/Applications" isDirectory:YES];
+    panel.allowedContentTypes = @[UTTypeApplication];
+    panel.prompt = @"Open";
+    panel.message = [NSString stringWithFormat:@"Choose an application to open “%@”.", url.lastPathComponent];
+    [panel beginSheetModalForWindow:window completionHandler:^(NSModalResponse answer) {
+        if (answer == NSModalResponseOK && panel.URL) [self open:url with:panel.URL];
+    }];
+}
+- (void)open:(NSURL *)url with:(NSURL *)app {
+    [NSWorkspace.sharedWorkspace openURLs:@[url] withApplicationAtURL:app
+        configuration:[NSWorkspaceOpenConfiguration configuration]
+        completionHandler:^(NSRunningApplication *, NSError *error) {
+            if (!error) return;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self warn:@"The item could not be opened." details:@[error.localizedDescription]];
+            });
+        }];
 }
 // The items a command applies to. A context menu entry carries its own. Shortcuts use the
 // selection.
@@ -1252,6 +1343,7 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
     }
     if (single) add(@"Open", @selector(openFromMenu:));
     if (folder) add(@"Open in New Tab", @selector(openInTabFromMenu:));
+    if (single) [menu addItemWithTitle:@"Open With" action:NULL keyEquivalent:@""].submenu = [self appsFor:items[0][@"URL"]];
     add(@"Quick Look", @selector(quickLook:));
     rule();
     add(@"Cut", @selector(cutItems:));

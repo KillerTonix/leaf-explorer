@@ -15,7 +15,8 @@ The interface follows the Chrome-style tabs and bookmarks bar that [Clover](http
 - Tabs that keep their own history. Duplicate, reorder, close and reopen them.
 - A bookmarks bar for folders you use often. Drag a folder onto it or press ⌘D.
 - A list sorted by name, date or size, with a filter for the current folder. It follows changes made in other apps.
-- Quick Look previews with Space.
+- Quick Look previews with Space, and Open With to pick another app.
+- File icons by type. Type a few letters to jump to a name.
 - Copy, cut, paste, rename, new folder and Move to Trash. Nothing is ever overwritten.
 - Drag and drop between folders, tabs, Finder and other apps.
 - Light and dark appearance, accent colors and other settings under ⌘,.
@@ -127,9 +128,11 @@ This is a source prototype for local testing. The portable C++ tests run on Linu
 | Open folder or file | Double-click, or select and press Return or ⌘↓ |
 | Open folder in another tab | Middle-click or ⌘-double-click |
 | Preview with Quick Look | Select items and press Space or ⌘Y. Up and Down move through the list while the preview is open. Space closes it |
-| Item menu | Right-click a file or folder for Open, Cut, Copy, Paste, Rename, Move to Trash, Show in Finder, Copy Path and Properties. Folders add Open in New Tab and Add to Bookmarks |
+| Item menu | Right-click a file or folder for Open, Open With, Quick Look, Cut, Copy, Paste, Rename, Move to Trash, Show in Finder, Copy Path and Properties. Folders add Open in New Tab and Add to Bookmarks |
 | Folder menu | Right-click empty space below the list for New Folder, Paste, Reload, Show in Finder and Properties |
 | Select several items | ⌘-click or Shift-click. ⌘A selects all |
+| Jump to a name | Type its first letters while the list has focus |
+| Open with another app | Right-click one item and choose Open With. The usual app comes first. Other… picks any application |
 | Cut / copy / paste files | ⌘X / ⌘C / ⌘V while the list has focus. Paste goes into the current folder |
 | Move to Trash | ⌘⌫ |
 | Rename / new folder / properties | F2 / ⇧⌘N / ⌘I |
@@ -161,6 +164,7 @@ This is a source prototype for local testing. The portable C++ tests run on Linu
 - A drop follows Finder. It moves items that stay on the same volume and copies items that change volume. The same no-replace rule applies.
 - Copies and cuts use the system clipboard, so they paste in Finder and Finder copies paste in Leaf. A cut moves the items when you paste. Copying anything else first cancels it. Large pastes run in the background without a progress bar.
 - Opening a file or an application hands it to macOS. Only open items you trust.
+- Files show the icon of their type and applications show their own. Folders keep Leaf's folder symbol in the accent color. Custom icons on single files and image thumbnails are not shown.
 - Open folder paths, active tab and bookmarks are kept as plain paths in local preferences under `local.leaf.browser`. These may include network share names. The window position and your settings are saved there too. The first launch adds bookmarks for Home, Desktop, Documents, Downloads and /Volumes. History and the last 30 closed tabs last only for this run. Closing the last tab quits and retains that location for the next launch.
 - Leaf lists folders you choose and may trigger macOS folder access prompts. It does not require Accessibility or Full Disk Access. A denied or missing folder stays in its tab. Navigate back or reconnect the drive and reload.
 - Connect SMB shares in Finder first. Browse them through /Volumes. The filter searches the current listing only.
