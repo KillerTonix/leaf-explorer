@@ -1,0 +1,101 @@
+# Leaf 0.1 for macOS
+
+Leaf is a single-window folder browser with a horizontal tab strip and bookmarks bar. Start it independently or build it with an optional **Open in Leaf** command for Finder. Either way, Finder stays in charge of ordinary folder opens.
+
+This is a source prototype for local testing. The portable C++ tests run on Linux and macOS. Both application modes compile, sign and render on macOS 27 with Apple silicon. Mouse and keyboard behavior has only been checked with scripted events so far. Hands-on interaction and the Finder service still need verification on a Mac.
+
+The interface follows the Chrome-style tabs and bookmarks bar that [Clover](http://en.ejie.me/) adds to Windows Explorer.
+
+## First run
+
+Use macOS 13 or newer with Xcode Command Line Tools or Xcode installed. If needed, run `xcode-select --install` in Terminal and finish the installation first. No additional dependencies are required.
+
+Unzip the archive in Downloads. In Terminal run
+
+```bash
+cd ~/Downloads/Leaf
+bash build.sh && open build/Leaf.app
+```
+
+The script tests the C++ core, compiles a native build for your current Mac architecture and signs it locally. The output is in the project's build directory. It is not a notarized distribution build. Quit Leaf before rebuilding.
+
+## Try the optional Finder command
+
+Quit Leaf, then run the following from the same project directory.
+
+```bash
+bash build.sh --finder && open build
+```
+
+Move the resulting Leaf.app to your Applications folder and open it there. Select a folder in Finder and choose **Finder → Services → Open in Leaf**. Several selected folders should open in separate tabs.
+
+If the service is missing, check **System Settings → Keyboard → Keyboard Shortcuts → Services** under Files and Folders and enable Open in Leaf. If needed, sign out and back in after installing. Avoid keeping multiple copies with the same bundle identifier.
+
+Uncheck the service there to hide it, or quit Leaf, rebuild with `bash build.sh --standalone` and replace the installed copy with the resulting bundle. The standalone build omits the service declaration. Neither mode replaces Finder or intercepts double-clicks.
+
+## Controls
+
+| Task | Action |
+| --- | --- |
+| New tab / close tab / reopen closed tab | ⌘T or the + after the last tab / ⌘W / ⇧⌘T |
+| Duplicate the current tab with its history | ⌘K or right-click a tab |
+| Switch tabs | Control-Tab / Control-Shift-Tab |
+| Open folder or file | Double-click, or select and press Return or ⌘↓ |
+| Open folder in another tab | Middle-click or ⌘-double-click |
+| Item menu | Right-click a file or folder for Open, Cut, Copy, Paste, Rename, Move to Trash, Show in Finder, Copy Path and Properties. Folders add Open in New Tab and Add to Bookmarks |
+| Folder menu | Right-click empty space below the list for New Folder, Paste, Reload, Show in Finder and Properties |
+| Select several items | ⌘-click or Shift-click. ⌘A selects all |
+| Cut / copy / paste files | ⌘X / ⌘C / ⌘V while the list has focus. Paste goes into the current folder |
+| Move to Trash | ⌘⌫ |
+| Rename / new folder / properties | F2 / ⇧⌘N / ⌘I |
+| Close a tab | Middle-click its title or use its close button |
+| Reorder tabs or bookmarks | Drag a tab or a bookmark along its strip |
+| Move items by dragging | Drop them on a folder row, on the empty list area or on a tab. Hold Option to copy. Hold Command to move across volumes |
+| Reach a folder in another tab while dragging | Rest on that tab until it comes forward |
+| Open or bookmark a folder by dragging | Drop it on the tab strip beside the tabs, or on the bookmarks bar |
+| Drag items out | Drag rows to Finder or another app. Files dragged in from Finder work the same way |
+| Open one or more folders in tabs | ⌘O |
+| Go back / forward / up | ⌘[ or Backspace / ⌘] / ⌘↑. Double-clicking empty space below the list also goes up |
+| Enter a folder path | ⌘L then Return. Try ~/Downloads or /Volumes |
+| Add or remove current folder | ⌘D or the star |
+| Open a bookmark in a new tab | Middle-click or ⌘-click |
+| Remove a bookmark | Right-click the bookmark and choose Remove Bookmark |
+| Scroll long strips | Swipe horizontally or use Shift and the mouse wheel |
+| Filter names in the current folder | ⌘F. Escape clears the filter |
+| Sort the list | Click the Name, Modified or Size header. Click it again to reverse the order. Folders stay above files |
+| Show hidden files / reload | ⇧⌘. / ⌘R |
+| Show or hide the bookmarks bar | ⇧⌘B |
+| Settings | ⌘, for appearance, accent color, where new tabs open, the bookmarks bar, hidden files, double-click to go up and a Trash confirmation |
+| Reveal selected item or current folder in Finder | ⇧⌘R |
+| Quit and keep current tabs | ⌘Q |
+
+## Scope and privacy
+
+- Leaf can copy, move, rename and trash items and create folders. It never erases or replaces anything. Removed items go to the Trash. A paste or new folder whose name is taken gets a numbered name such as `Notes copy.txt`. Renaming onto an existing name is refused. There is no undo. Recover a trashed item from the Trash in Finder.
+- A drop follows Finder. It moves items that stay on the same volume and copies items that change volume. The same no-replace rule applies.
+- Copies and cuts use the system clipboard, so they paste in Finder and Finder copies paste in Leaf. A cut moves the items when you paste. Copying anything else first cancels it. Large pastes run in the background without a progress bar.
+- Opening a file or an application hands it to macOS. Only open items you trust.
+- Open folder paths, active tab and bookmarks are kept as plain paths in local preferences under `local.leaf.browser`. These may include network share names. The window position and your settings are saved there too. The first launch adds bookmarks for Home, Desktop, Documents, Downloads and /Volumes. History and the last 30 closed tabs last only for this run. Closing the last tab quits and retains that location for the next launch.
+- Leaf lists folders you choose and may trigger macOS folder access prompts. It does not require Accessibility or Full Disk Access. A denied or missing folder stays in its tab. Navigate back or reconnect the drive and reload.
+- Connect SMB shares in Finder first. Browse them through /Volumes. The filter searches the current listing only. Folder changes require a reload.
+- Tabs shrink as more open and the strip scrolls once they reach their minimum width. Dates and sizes follow your macOS language and region settings.
+- Tab pinning, dragging a tab out into its own window, nested bookmarks, automatic interception of opens and a Windows interface are outside this first prototype.
+
+## Verification on a Mac
+
+1. Build and open the standalone version. Open Home and Downloads in separate tabs. Navigate in the first tab, then test Back and Forward in each.
+2. Add a bookmark, open it in a new tab and reopen a closed tab. Duplicate a tab and step Back in the copy. Quit and restart. Check that the active folder and bookmarks survived.
+3. Enter a missing folder path. Check the error and use Back. Switch tabs during a slow folder load and confirm that the current listing stays correct.
+4. Test both light and dark appearance. Narrow the window, open several tabs and scroll the strip.
+5. Build the Finder version. Select two folders and invoke the service with Leaf both stopped and running. Confirm that an ordinary Finder double-click still opens in Finder.
+
+## Project layout
+
+- `Core/Names.hpp` holds the portable naming rules for rename, paste and new folders.
+- `Core/Session.hpp` contains the portable C++17 model for tab history, selection, duplication, reordering, closed tabs and ordered bookmarks. Paths are opaque UTF-8 strings.
+- `Mac/Leaf.mm` uses Objective-C++ to connect the model directly to native AppKit controls and Foundation file APIs. Background listing results are discarded if a newer navigation has started.
+- `Mac/Icon.mm` draws the app icon. The build script runs it and packs the result into the bundle.
+- `Mac/Info.plist` declares the optional folder service. The build script strips this key by default.
+- `Tests/session.cpp` covers naming rules, Unicode, Windows and network-style paths, history branching, selection after closing, duplication, history and closed-tab limits, bookmark order, restoration and randomized actions. Run `bash build.sh --test` with a C++17 compiler on Linux or macOS.
+
+Apple references include [Providing a Service](https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/SysServices/Articles/providing.html) and [Services Properties](https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/SysServices/Articles/properties.html).

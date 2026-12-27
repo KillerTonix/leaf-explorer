@@ -1,0 +1,72 @@
+# Test Leaf
+
+Use the [root guide](../AGENTS.md) and run all commands from the directory containing `build.sh`.
+
+## Portable checks on Linux or macOS
+
+Use Bash and a C++17 compiler. Set `CXX` to the compiler executable if you need a specific one.
+
+```bash
+bash -n build.sh && bash build.sh --test
+```
+
+Expect exit status zero and `Leaf core tests passed (including 30,000 random actions).` The script compiles and runs `Tests/session.cpp` in a temporary directory. It exits before building the Mac application.
+
+- Add focused regression cases before the randomized loop. Reproduce the failure on the old implementation and rerun after the change.
+- Keep assertions enabled. Some current assertions also perform model actions. Store new action results in variables before asserting when later steps depend on them.
+- The loop uses seed 19 and checks the active index and path after each action. For a random failure, record the compiler, iteration and action sequence. Reduce it to an explicit regression test.
+- File operations change real files. Exercise them only inside the temporary fixture and never on the user's folders.
+- Use synthetic paths for Unicode, spaces, drive letters and UNC shares. These tests exercise string handling. They do not establish Windows or network compatibility.
+
+## Mac interaction checks
+
+Use [Mac/AGENTS.md](../Mac/AGENTS.md) to build and launch. For session tests, prefer a disposable macOS test account because opening a folder updates the current user's preferences. Create a small fixture in Terminal.
+
+```bash
+fixture="$(mktemp -d "${TMPDIR:-/tmp}/leaf-check.XXXXXXXX")" &&
+mkdir -p "$fixture/Folder A/Child" "$fixture/Երևան" &&
+touch "$fixture/Example.txt" "$fixture/.hidden" &&
+printf '%s\n' "$fixture"
+```
+
+Paste the printed path into Leaf with ⌘L and press Return. Choose checks relevant to the change.
+
+| Exercise | Expected result |
+| --- | --- |
+| Open the fixture, filter for `example`, then clear the filter | Only `Example.txt` matches. Clearing restores both folders and the visible file. |
+| Toggle ⇧⌘. twice | The hidden file appears and then disappears. |
+| Click the Modified header twice, then the Size header, with a row selected | The newest item comes first, then the oldest. Size puts the largest file first. Folders stay above files, an arrow marks the sorted column and the selected item stays selected. The order survives a restart. |
+| Open a folder, then press Backspace with the list focused | Leaf goes back. Backspace still deletes text in the location and filter fields. |
+| Open Settings with ⌘,. Change appearance and accent color, hide the bookmarks bar and switch new tabs to the current folder | Each change applies at once and survives a restart. The list grows into the bookmarks row. A new tab opens the current folder. |
+| Turn on the Trash confirmation and press ⌘⌫ on a fixture file | A sheet asks first. Cancel leaves the file in place. |
+| Open many tabs with scroll bars set to always show in System Settings | Tabs stay in their row. The + sits after the last tab, then at the right end once the strip is full. |
+| Open Folder A, then Child. Go back and open the Unicode folder via its full path. | Forward is unavailable after branching. Unicode text remains intact. |
+| Middle-click a folder in the fixture. Close it with ⌘W and reopen with ⇧⌘T. | The original tab stays open and the reopened tab becomes active. |
+| Duplicate a tab that has history with ⌘K, then press ⌘[ in the copy | The copy opens to the right and becomes active. The original keeps its folder. |
+| Double-click the empty area below the rows, then double-click a column header | The first goes up one folder. The header does nothing. |
+| Open three tabs. Press Control-Tab, then Control-Shift-Tab | Selection moves right, then back left, wrapping at the ends. |
+| Right-click Folder A, `Example.txt` and the empty area below the rows | Folder and file menus offer Open, Cut, Copy, Paste, Rename, Move to Trash, Show in Finder, Copy Path and Properties. The folder adds Open in New Tab and Add to Bookmarks. Empty space offers New Folder, Paste, Reload, Show in Finder and Properties. |
+| Copy `Example.txt` and paste twice in the same folder | `Example copy.txt` and `Example copy 2.txt` appear. The original is unchanged. |
+| Cut `Example.txt`, open Folder A and paste | The cut row dims. The file moves into Folder A and leaves the fixture root. |
+| Copy Folder A, open it and paste | A warning says it cannot be placed inside itself. Nothing is created. |
+| Rename `Example.txt` to an existing name, then to `a/b`, then to a free name | The first two are refused with a warning. The third renames and selects the item. |
+| Create a folder with ⇧⌘N and cancel the rename | `untitled folder` stays. A second one becomes `untitled folder 2`. |
+| Select a fixture file and press ⌘⌫ | It leaves the list and appears in the Trash. Only trash files you created for the test. |
+| Drag a tab past its neighbors and release. Then click a tab without moving | The tab lands in the new slot and becomes active. A plain click only selects. |
+| Drag a bookmark past its neighbors, to both ends of the bar, and release. Then click one without moving | It lands in the new place and the order survives a restart. A plain click opens the folder. Middle-click and ⌘-click still open a new tab. |
+| Drag `Example.txt` onto Folder A. Repeat with another file while holding Option | The first file moves. The second is copied and stays in place. |
+| Drag a file onto empty space in its own folder, and Folder A onto itself | Neither drop is accepted. |
+| Drag a file onto a background tab and wait | The tab comes forward. Dropping on the tab moves the file into its folder. |
+| Drag Folder A to the tab strip beside the tabs, then to the bookmarks bar | It opens in a new tab. It then appears as a bookmark. A file is refused in both places. |
+| Drag a fixture file to a Finder window and one from Finder into Leaf | Both arrive. Use only fixture files. |
+| Open Properties for a file and for a folder | Kind, location, size, dates, permissions and owner appear. The folder size fills in after a moment. |
+| Bookmark Folder A, open a second tab and quit with ⌘Q. Launch the same build again. | Both tabs, their order, the active tab and the bookmark survive. Closed-tab history resets. |
+| Enter a nonexistent child path, then use ⌘[ | An error appears. Back restores the previous folder and its listing. |
+| Start loading a slow folder if available, then switch to the fixture | The older listing or error cannot replace the fixture when it finishes. |
+| Resize the window with many tabs in light and dark modes | Tabs shrink, then the strip scrolls. The selected tab stays reachable. The Name column narrows while Modified and Size stay visible. |
+
+For Finder changes, check the service with Leaf stopped and already running. See the [Finder steps](../Mac/AGENTS.md#optional-finder-service). Remove only test bookmarks and tabs you added. Clean up the generated fixture after leaving it. Preserve unrelated files and preferences.
+
+## Report results
+
+Give the host OS, build mode, commands and observed outcomes. For failures, include the smallest reproduction, expected behavior, actual behavior and first useful diagnostic. Mark unavailable hardware, network, Finder or GUI checks as untested.
