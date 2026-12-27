@@ -17,7 +17,8 @@ The interface follows the Chrome-style tabs and bookmarks bar that [Clover](http
 - A list sorted by name, date or size, with a filter for the current folder. It follows changes made in other apps.
 - Quick Look previews with Space, and Open With to pick another app.
 - File icons by type. Type a few letters to jump to a name.
-- Copy, cut, paste, rename, new folder and Move to Trash. Nothing is ever overwritten.
+- Copy, cut, paste, rename, new folder and Move to Trash, with undo and redo. Nothing is ever overwritten.
+- Progress for long copies, with a Stop button.
 - Drag and drop between folders, tabs, Finder and other apps.
 - Light and dark appearance, accent colors and other settings under ⌘,.
 
@@ -135,6 +136,8 @@ This is a source prototype for local testing. The portable C++ tests run on Linu
 | Open with another app | Right-click one item and choose Open With. The usual app comes first. Other… picks any application |
 | Cut / copy / paste files | ⌘X / ⌘C / ⌘V while the list has focus. Paste goes into the current folder |
 | Move to Trash | ⌘⌫ |
+| Undo / redo a file change | ⌘Z / ⇧⌘Z while the list has focus. Covers copy, move, rename, new folder and Move to Trash |
+| Stop a long copy | The ✕ beside the progress bar at the right of the status bar |
 | Rename / new folder / properties | F2 / ⇧⌘N / ⌘I |
 | Close a tab | Middle-click its title or use its close button |
 | Reorder tabs or bookmarks | Drag a tab or a bookmark along its strip |
@@ -160,9 +163,11 @@ This is a source prototype for local testing. The portable C++ tests run on Linu
 
 ## Scope and privacy
 
-- Leaf can copy, move, rename and trash items and create folders. It never erases or replaces anything. Removed items go to the Trash. A paste or new folder whose name is taken gets a numbered name such as `Notes copy.txt`. Renaming onto an existing name is refused. There is no undo. Recover a trashed item from the Trash in Finder.
+- Leaf can copy, move, rename and trash items and create folders. It never erases or replaces anything. Removed items go to the Trash. A paste or new folder whose name is taken gets a numbered name such as `Notes copy.txt`. Renaming onto an existing name is refused.
+- Undo reverses the last change and redo repeats it. Undoing a copy or a new folder moves it to the Trash. Undoing Move to Trash puts the item back. Undo never writes over an item that has since taken the old name. It reports that item and leaves it alone. The history holds the last 50 changes and ends when Leaf quits.
 - A drop follows Finder. It moves items that stay on the same volume and copies items that change volume. The same no-replace rule applies.
-- Copies and cuts use the system clipboard, so they paste in Finder and Finder copies paste in Leaf. A cut moves the items when you paste. Copying anything else first cancels it. Large pastes run in the background without a progress bar.
+- Copies and cuts use the system clipboard, so they paste in Finder and Finder copies paste in Leaf. A cut moves the items when you paste. Copying anything else first cancels it.
+- File work runs in the background, one job at a time. A job that takes more than a moment shows its progress in the status bar. A copy counts bytes and can be stopped part way. Finished items stay. A half-written file is discarded and a half-copied folder goes to the Trash. A move to another volume counts items and stops between them. Quitting during a job asks first.
 - Opening a file or an application hands it to macOS. Only open items you trust.
 - Files show the icon of their type and applications show their own. Folders keep Leaf's folder symbol in the accent color. Custom icons on single files and image thumbnails are not shown.
 - Open folder paths, active tab and bookmarks are kept as plain paths in local preferences under `local.leaf.browser`. These may include network share names. The window position and your settings are saved there too. The first launch adds bookmarks for Home, Desktop, Documents, Downloads and /Volumes. History and the last 30 closed tabs last only for this run. Closing the last tab quits and retains that location for the next launch.

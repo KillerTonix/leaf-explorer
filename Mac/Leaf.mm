@@ -5,6 +5,8 @@
 #include "../Core/Session.hpp"
 #include "../Core/Names.hpp"
 #include <atomic>
+#include <copyfile.h>
+#include <sys/stat.h>
 #include <memory>
 
 static const CGFloat kTabWidth = 184, kTabMinWidth = 128, kTabGap = 4, kTabHeight = 32;
@@ -128,6 +130,136 @@ static NSArray<NSDictionary *> *sortRows(NSArray<NSDictionary *> *rows, NSString
 }
 
 // A column header. The sorted column shows an arrow. 1 points up for ascending.
+// One reversible change on disk. Undoing a change runs the opposite steps.
+typedef NS_ENUM(NSInteger, StepKind) { StepMove, StepTrash, StepRestore };
+@interface Step : NSObject
+@property StepKind kind;
+@property NSURL *from, *to; // A trash step has no destination. The Trash picks one.
+@end
+@implementation Step
++ (Step *)kind:(StepKind)kind from:(NSURL *)from to:(NSURL *)to {
+    Step *step = [Step new];
+    step.kind = kind;
+    step.from = from;
+    step.to = to;
+    return step;
+}
+@end
+// A change the user can undo or redo, with the steps that reverse it.
+@interface Change : NSObject
+@property (copy) NSString *name;
+@property NSArray<Step *> *steps;
+@end
+@implementation Change
+@end
+
+// Work on files that runs off the main thread. The status bar reads these counters.
+@interface Job : NSObject {
+@public
+    std::atomic<long long> total, done; // Bytes when `bytes` is set and `sized` is true.
+    std::atomic<int> index, count;      // The item in hand and how many there are.
+    std::atomic<bool> stop, sized;
+}
+@property (copy) NSString *verb;
+@property BOOL bytes;
+@property NSTimeInterval began;
+@end
+@implementation Job
+@end
+
+// The bytes a copy of this item has to write, for the progress bar.
+static long long bytesIn(NSURL *url, Job *job) {
+    NSArray *keys = @[NSURLIsRegularFileKey, NSURLFileSizeKey];
+    NSDictionary *own = [url resourceValuesForKeys:@[NSURLIsRegularFileKey, NSURLFileSizeKey, NSURLIsDirectoryKey,
+                                                     NSURLIsSymbolicLinkKey] error:nullptr];
+    if (numeric(own[NSURLIsRegularFileKey]).boolValue) return numeric(own[NSURLFileSizeKey]).longLongValue;
+    if (!numeric(own[NSURLIsDirectoryKey]).boolValue || numeric(own[NSURLIsSymbolicLinkKey]).boolValue) return 0;
+    long long sum = 0;
+    for (NSURL *each in [NSFileManager.defaultManager enumeratorAtURL:url includingPropertiesForKeys:keys
+                                                              options:(NSDirectoryEnumerationOptions)0 errorHandler:nil]) {
+        if (job->stop) break;
+        @autoreleasepool {
+            NSDictionary *props = [each resourceValuesForKeys:keys error:nullptr];
+            if (numeric(props[NSURLIsRegularFileKey]).boolValue) sum += numeric(props[NSURLFileSizeKey]).longLongValue;
+        }
+    }
+    return sum;
+}
+struct CopyRun {
+    Job *job;
+    long long base;  // Bytes finished before the file in hand.
+    NSString *why;
+};
+static int copyStatus(int what, int stage, copyfile_state_t state, const char *source, const char *, void *context) {
+    CopyRun *run = (CopyRun *)context;
+    if (run->job->stop) return COPYFILE_QUIT;
+    if (stage == COPYFILE_ERR) {
+        NSString *name = [NSFileManager.defaultManager stringWithFileSystemRepresentation:source length:strlen(source)];
+        run->why = [NSString stringWithFormat:@"“%@” could not be copied. %s.", name.lastPathComponent, strerror(errno)];
+        return COPYFILE_QUIT;
+    }
+    if (what == COPYFILE_COPY_DATA && stage == COPYFILE_PROGRESS) {
+        off_t copied = 0;
+        copyfile_state_get(state, COPYFILE_STATE_COPIED, &copied);
+        run->job->done = run->base + copied;
+    } else if (what == COPYFILE_RECURSE_FILE && stage == COPYFILE_FINISH) {
+        struct stat info;
+        if (!lstat(source, &info) && S_ISREG(info.st_mode)) run->base += info.st_size;
+        run->job->done = run->base;
+    }
+    return COPYFILE_CONTINUE;
+}
+// Copies one item and reports progress in bytes. It refuses to write over anything, clones
+// where the volume can and copies a symbolic link as a link. Returns nil on success.
+static NSString *copyItem(NSURL *source, NSURL *target, Job *job) {
+    CopyRun run = {job, job->done.load(), nil};
+    copyfile_state_t state = copyfile_state_alloc();
+    copyfile_state_set(state, COPYFILE_STATE_STATUS_CB, (const void *)copyStatus);
+    copyfile_state_set(state, COPYFILE_STATE_STATUS_CTX, &run);
+    int result = copyfile(source.fileSystemRepresentation, target.fileSystemRepresentation, state,
+        COPYFILE_ALL | COPYFILE_RECURSIVE | COPYFILE_CLONE | COPYFILE_EXCL | COPYFILE_NOFOLLOW);
+    int reason = errno;
+    copyfile_state_free(state);
+    if (!result) return nil;
+    return run.why ?: [NSString stringWithFormat:@"“%@” could not be copied. %s.", source.lastPathComponent, strerror(reason)];
+}
+// Runs steps and returns the steps that reverse the ones that worked. A step never writes over
+// an existing item. Steps not reached because the job was stopped come back in `left`.
+static NSArray<Step *> *perform(NSArray<Step *> *steps, Job *job, NSMutableArray<NSString *> *problems,
+                                NSArray<Step *> **left) {
+    NSFileManager *files = [NSFileManager new];
+    NSMutableArray<Step *> *reverse = [NSMutableArray array];
+    NSUInteger at = 0;
+    for (; at < steps.count && !job->stop; at++) {
+        Step *step = steps[at];
+        job->index = (int)at + 1;
+        NSError *error = nil;
+        NSString *name = (step.kind == StepTrash ? step.from : step.to).lastPathComponent;
+        if (step.kind == StepTrash) {
+            NSURL *resting = nil;
+            if ([files trashItemAtURL:step.from resultingItemURL:&resting error:&error] && resting)
+                [reverse addObject:[Step kind:StepRestore from:resting to:step.from]];
+            else [problems addObject:error.localizedDescription ?: [NSString stringWithFormat:@"“%@” could not be moved to the Trash.", name]];
+            continue;
+        }
+        // A change of letter case names the same item on most Mac volumes.
+        BOOL sameItem = [step.from.path caseInsensitiveCompare:step.to.path] == NSOrderedSame;
+        if (!sameItem && present(step.to.path)) {
+            [problems addObject:[NSString stringWithFormat:@"“%@” stays where it is. An item with that name is already in “%@”.",
+                                 name, step.to.URLByDeletingLastPathComponent.lastPathComponent]];
+            continue;
+        }
+        if (![files moveItemAtURL:step.from toURL:step.to error:&error]) {
+            [problems addObject:error.localizedDescription];
+            continue;
+        }
+        [reverse addObject:step.kind == StepRestore ? [Step kind:StepTrash from:step.to to:nil]
+                                                    : [Step kind:StepMove from:step.to to:step.from]];
+    }
+    if (left) *left = [steps subarrayWithRange:NSMakeRange(at, steps.count - at)];
+    return reverse;
+}
+
 // Reads one folder into unsorted rows. Runs off the main thread.
 static NSArray<NSDictionary *> *listFolder(NSString *p, BOOL hidden, NSError **error) {
     NSDirectoryEnumerationOptions opts = hidden ? (NSDirectoryEnumerationOptions)0 :
@@ -466,6 +598,13 @@ static NSArray<NSDictionary *> *listFolder(NSString *p, BOOL hidden, NSError **e
 }
 @end
 
+// The list forwards Undo and Redo here while it has focus.
+@protocol ChangeHistory
+- (NSString *)changeTitle:(BOOL)redo; // Nil when there is nothing to undo or redo.
+- (void)undoChange:(id)sender;
+- (void)redoChange:(id)sender;
+@end
+
 @interface FileTable : NSTableView
 @property (copy) void (^middleClick)(NSInteger);
 @end
@@ -482,8 +621,16 @@ static NSArray<NSDictionary *> *listFolder(NSString *p, BOOL hidden, NSError **e
 - (void)copy:(id)sender { [NSApp sendAction:@selector(copyItems:) to:self.target from:sender]; }
 - (void)paste:(id)sender { [NSApp sendAction:@selector(pasteItems:) to:self.target from:sender]; }
 - (void)delete:(id)sender { [NSApp sendAction:@selector(trashItems:) to:self.target from:sender]; }
+- (void)undo:(id)sender { [(id<ChangeHistory>)self.target undoChange:sender]; }
+- (void)redo:(id)sender { [(id<ChangeHistory>)self.target redoChange:sender]; }
 - (BOOL)validateUserInterfaceItem:(id<NSValidatedUserInterfaceItem>)item {
     SEL action = item.action;
+    if (action == @selector(undo:) || action == @selector(redo:)) {
+        BOOL redo = action == @selector(redo:);
+        NSString *title = [(id<ChangeHistory>)self.target changeTitle:redo];
+        if ([(id)item isKindOfClass:NSMenuItem.class]) [(NSMenuItem *)item setTitle:title ?: (redo ? @"Redo" : @"Undo")];
+        return title != nil;
+    }
     if (action == @selector(cut:) || action == @selector(copy:) || action == @selector(delete:))
         return self.selectedRow >= 0;
     if (action == @selector(paste:)) return holdsFiles(clipboard());
@@ -508,7 +655,7 @@ static NSArray<NSDictionary *> *listFolder(NSString *p, BOOL hidden, NSError **e
 @end
 
 @interface Leaf : NSObject <NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate,
-                              NSTextFieldDelegate, NSMenuDelegate, DropHost,
+                              NSTextFieldDelegate, NSMenuDelegate, DropHost, ChangeHistory,
                               QLPreviewPanelDataSource, QLPreviewPanelDelegate> {
     leaf::Session session;
     NSWindow *window;
@@ -535,6 +682,14 @@ static NSArray<NSDictionary *> *listFolder(NSString *p, BOOL hidden, NSError **e
     BOOL loaded;                    // The folder on screen has a listing.
     BOOL checking, stale;           // A recheck is running. Another change arrived meanwhile.
     NSMutableArray<NSArray<NSURL *> *> *waiting; // Items handed over before the window existed.
+    dispatch_queue_t worker;        // File jobs run here one at a time.
+    NSMutableArray<Job *> *jobs;    // The running job first, then the ones waiting.
+    NSTimer *jobTimer;
+    NSView *jobBox;                 // Progress in the status bar: text, bar and Stop.
+    NSTextField *jobText;
+    NSProgressIndicator *jobBar;
+    NSMutableArray<Change *> *past, *future; // Changes that can be undone and redone.
+    BOOL quitting;                  // Quit once the running jobs have stopped.
 }
 - (void)refresh;
 - (void)openRow:(NSInteger)row inTab:(BOOL)newTab;
@@ -586,6 +741,7 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
     command(file, @"Toggle Bookmark", self, @selector(bookmark:), @"d");
     NSMenu *edit = [self menu:@"Edit"];
     command(edit, @"Undo", nil, @selector(undo:), @"z");
+    command(edit, @"Redo", nil, @selector(redo:), @"z").keyEquivalentModifierMask = shifted;
     command(edit, @"Cut", nil, @selector(cut:), @"x");
     command(edit, @"Copy", nil, @selector(copy:), @"c");
     command(edit, @"Paste", nil, @selector(paste:), @"v");
@@ -802,6 +958,30 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
     status.textColor = glyphColor();
     status.lineBreakMode = NSLineBreakByTruncatingTail;
     [root addSubview:status];
+    // A running file job shows here: what it is doing, a bar and a Stop button.
+    jobBox = [[NSView alloc] initWithFrame:NSMakeRect(W - 412, 3, 402, 24)];
+    jobBox.autoresizingMask = NSViewMinXMargin;
+    jobBox.hidden = YES;
+    jobText = [NSTextField labelWithString:@""];
+    jobText.frame = NSMakeRect(0, 4, 250, 17);
+    jobText.alignment = NSTextAlignmentRight;
+    jobText.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
+    jobText.textColor = glyphColor();
+    jobText.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    [jobBox addSubview:jobText];
+    jobBar = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(258, 6, 118, 12)];
+    jobBar.style = NSProgressIndicatorStyleBar;
+    jobBar.controlSize = NSControlSizeSmall;
+    jobBar.minValue = 0;
+    jobBar.maxValue = 1;
+    [jobBox addSubview:jobBar];
+    [self button:jobBox frame:NSMakeRect(380, 2, 20, 20) image:@"xmark.circle.fill"
+            hint:@"Stop" action:@selector(stopJob:)].autoresizingMask = NSViewNotSizable;
+    [root addSubview:jobBox];
+    worker = dispatch_queue_create("local.leaf.files", DISPATCH_QUEUE_SERIAL);
+    jobs = [NSMutableArray array];
+    past = [NSMutableArray array];
+    future = [NSMutableArray array];
     [window setFrameAutosaveName:@"LeafBrowser"];
 }
 
@@ -1433,45 +1613,209 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
     }
     [self transfer:sources to:text(session.current().path) moving:moving];
 }
-// Copy or move items into a folder in the background. Used by paste and by drops.
+// File jobs. Each one is queued, runs on the worker and reports back on the main thread.
+- (Job *)queue:(NSString *)verb count:(NSUInteger)count bytes:(BOOL)bytes {
+    Job *job = [Job new];
+    job.verb = verb;
+    job.bytes = bytes;
+    job.began = NSProcessInfo.processInfo.systemUptime;
+    job->count = (int)count;
+    [jobs addObject:job];
+    if (!jobTimer) {
+        jobTimer = [NSTimer timerWithTimeInterval:0.1 target:self selector:@selector(showJob) userInfo:nil repeats:YES];
+        [NSRunLoop.mainRunLoop addTimer:jobTimer forMode:NSRunLoopCommonModes];
+    }
+    return job;
+}
+- (void)finish:(Job *)job {
+    [jobs removeObjectIdenticalTo:job];
+    [self showJob];
+    if (quitting && !jobs.count) [NSApp replyToApplicationShouldTerminate:YES];
+}
+// A job that ends quickly never shows. A longer one takes the right of the status bar.
+- (void)showJob {
+    Job *job = jobs.firstObject;
+    BOOL show = job && NSProcessInfo.processInfo.systemUptime - job.began > 0.4;
+    if (!job) {
+        [jobTimer invalidate];
+        jobTimer = nil;
+    }
+    if (show == jobBox.hidden) {
+        jobBox.hidden = !show;
+        NSRect frame = status.frame;
+        frame.size.width = MAX(0, NSWidth(status.superview.bounds) - 30 - (show ? NSWidth(jobBox.frame) + 12 : 0));
+        status.frame = frame;
+        if (!show) [jobBar stopAnimation:nil];
+    }
+    if (!show) return;
+    int count = job->count, index = MIN(MAX(job->index.load(), 1), MAX(count, 1));
+    long long total = job->total, done = MIN(job->done.load(), total);
+    BOOL measured = job.bytes && job->sized && total > 0;
+    NSMutableString *line = [NSMutableString stringWithString:job->stop ? @"Stopping" : job.verb];
+    if (job.bytes && !job->sized && !job->stop) [line setString:@"Preparing"];
+    else if (count > 1) [line appendFormat:@" %d of %d", index, count];
+    if (measured)
+        [line appendFormat:@"  ·  %@ of %@", [NSByteCountFormatter stringFromByteCount:done countStyle:NSByteCountFormatterCountStyleFile],
+            [NSByteCountFormatter stringFromByteCount:total countStyle:NSByteCountFormatterCountStyleFile]];
+    if (jobs.count > 1) [line appendFormat:@"  ·  %lu waiting", (unsigned long)jobs.count - 1];
+    jobText.stringValue = line;
+    BOOL known = measured || (!job.bytes && count > 1);
+    jobBar.indeterminate = !known;
+    if (known) jobBar.doubleValue = measured ? (double)done / total : (double)(index - 1) / count;
+    else [jobBar startAnimation:nil];
+}
+- (void)stopJob:(id)sender {
+    Job *job = jobs.firstObject;
+    if (job) job->stop = true;
+    [self showJob];
+}
+// Quitting in the middle of a job would leave a half-written copy behind, so the job is
+// stopped first and the app quits when it has cleaned up.
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)app {
+    if (!jobs.count) return NSTerminateNow;
+    if (!quitting) {
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = @"Leaf is still working on files.";
+        alert.informativeText = @"Quitting stops the work. Items that are finished stay. An unfinished copy is not kept.";
+        [alert addButtonWithTitle:@"Keep Working"];
+        [alert addButtonWithTitle:@"Stop and Quit"];
+        if (window.visible ? [alert runModal] == NSAlertFirstButtonReturn : NO) return NSTerminateCancel;
+        if (!jobs.count) return NSTerminateNow;
+        quitting = YES;
+    }
+    for (Job *job in jobs) job->stop = true;
+    return NSTerminateLater;
+}
+// Changes made here can be undone and redone, one job at a time.
+- (void)note:(NSString *)name steps:(NSArray<Step *> *)steps {
+    if (!steps.count) return;
+    Change *change = [Change new];
+    change.name = name;
+    change.steps = steps;
+    [past addObject:change];
+    if (past.count > 50) [past removeObjectAtIndex:0];
+    [future removeAllObjects];
+}
+- (NSString *)changeTitle:(BOOL)redo {
+    Change *change = (redo ? future : past).lastObject;
+    if (!change || jobs.count) return nil;
+    return [NSString stringWithFormat:@"%@ %@", redo ? @"Redo" : @"Undo", change.name];
+}
+- (void)undoChange:(id)sender { [self replay:NO]; }
+- (void)redoChange:(id)sender { [self replay:YES]; }
+- (void)replay:(BOOL)redo {
+    NSMutableArray<Change *> *source = redo ? future : past, *other = redo ? past : future;
+    Change *change = source.lastObject;
+    if (!change || jobs.count) { NSBeep(); return; }
+    [source removeLastObject];
+    // The last step taken is the first one reversed.
+    NSArray<Step *> *steps = change.steps.reverseObjectEnumerator.allObjects;
+    Job *job = [self queue:[NSString stringWithFormat:@"%@ %@", redo ? @"Redoing" : @"Undoing", change.name]
+                     count:steps.count bytes:NO];
+    dispatch_async(worker, ^{
+        NSMutableArray<NSString *> *problems = [NSMutableArray array];
+        NSArray<Step *> *left = nil;
+        NSArray<Step *> *reverse = perform(steps, job, problems, &left);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (reverse.count) {
+                Change *back = [Change new];
+                back.name = change.name;
+                back.steps = reverse;
+                [other addObject:back];
+            }
+            if (left.count) {
+                Change *rest = [Change new];
+                rest.name = change.name;
+                rest.steps = left.reverseObjectEnumerator.allObjects;
+                [source addObject:rest];
+            }
+            [self finish:job];
+            // Select what came back into the folder on screen.
+            NSString *showing = text(self->session.current().path);
+            NSMutableArray<NSString *> *names = [NSMutableArray array];
+            for (Step *step in reverse) {
+                NSURL *now = step.from; // A reversing step starts where the item is now.
+                if (step.kind != StepRestore && [now.path.stringByDeletingLastPathComponent isEqual:showing])
+                    [names addObject:now.lastPathComponent];
+            }
+            if (names.count) [self changed:showing select:names title:@"" problems:nil];
+            else [self recheck];
+            [self warn:redo ? @"Some changes could not be redone." : @"Some changes could not be undone." details:problems];
+        });
+    });
+}
+// Copy or move items into a folder in the background. Used by paste and by drops. A copy
+// reports its progress in bytes and can be stopped part way. A move reports items.
 - (void)transfer:(NSArray<NSURL *> *)sources to:(NSString *)here moving:(BOOL)moving {
     NSURL *folder = [NSURL fileURLWithPath:here isDirectory:YES];
-    status.stringValue = [NSString stringWithFormat:@"%@ %lu %@…", moving ? @"Moving" : @"Copying",
-        (unsigned long)sources.count, sources.count == 1 ? @"item" : @"items"];
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+    Job *job = [self queue:moving ? @"Moving" : @"Copying" count:sources.count bytes:!moving];
+    dispatch_async(worker, ^{
         NSFileManager *files = [NSFileManager new];
         NSMutableArray *made = [NSMutableArray array], *problems = [NSMutableArray array];
+        NSMutableArray<Step *> *reverse = [NSMutableArray array];
         NSMutableSet *emptied = [NSMutableSet set];
-        for (NSURL *source in sources) {
+        NSMutableArray<NSNumber *> *sizes = [NSMutableArray array];
+        if (!moving) {
+            long long sum = 0;
+            for (NSURL *source in sources) {
+                [sizes addObject:@(bytesIn(source, job))];
+                sum += sizes.lastObject.longLongValue;
+            }
+            job->total = sum;
+            job->sized = true;
+        }
+        long long finished = 0;
+        NSString *unfinished = nil;
+        for (NSUInteger i = 0; i < sources.count && !job->stop; i++) {
+            NSURL *source = sources[i];
+            job->index = (int)i + 1;
+            long long size = moving ? 0 : sizes[i].longLongValue;
             NSString *from = source.path;
             if (moving && [from.stringByDeletingLastPathComponent isEqual:here]) continue;
             BOOL isFolder = NO;
             [files fileExistsAtPath:from isDirectory:&isFolder];
-            if (isFolder && leaf::inside(pathOf(here), pathOf(from))) {
-                [problems addObject:[NSString stringWithFormat:@"“%@” cannot be placed inside itself.",
-                                                               from.lastPathComponent]];
-                continue;
+            NSString *why = nil;
+            NSURL *target = nil;
+            if (isFolder && leaf::inside(pathOf(here), pathOf(from)))
+                why = [NSString stringWithFormat:@"“%@” cannot be placed inside itself.", from.lastPathComponent];
+            else {
+                target = freeURL(folder, from.lastPathComponent, isFolder, !moving);
+                NSError *error = nil;
+                if (!moving) why = copyItem(source, target, job);
+                else if (![files moveItemAtURL:source toURL:target error:&error]) why = error.localizedDescription;
             }
-            NSURL *target = freeURL(folder, from.lastPathComponent, isFolder, !moving);
-            NSError *error = nil;
-            BOOL done = moving ? [files moveItemAtURL:source toURL:target error:&error]
-                               : [files copyItemAtURL:source toURL:target error:&error];
-            if (!done) {
-                [problems addObject:error.localizedDescription];
+            finished += size;
+            if (!moving) job->done = finished;
+            if (why) {
+                // Half a copy looks like a whole one, so it leaves through the Trash.
+                if (!moving && target && present(target.path) &&
+                    [files trashItemAtURL:target resultingItemURL:nil error:nullptr]) unfinished = from.lastPathComponent;
+                if (!job->stop) [problems addObject:why];
                 continue;
             }
             [made addObject:target.lastPathComponent];
+            [reverse addObject:moving ? [Step kind:StepMove from:target to:source] : [Step kind:StepTrash from:target to:nil]];
             if (moving) [emptied addObject:from.stringByDeletingLastPathComponent];
         }
+        BOOL stopped = job->stop;
         dispatch_async(dispatch_get_main_queue(), ^{
+            [self finish:job];
+            [self note:moving ? @"Move" : @"Copy" steps:reverse];
             // Reload when the visible folder gained items or lost some to a move.
             NSString *showing = text(self->session.current().path);
             if ([showing isEqual:here])
                 [self changed:here select:made title:@"" problems:nil];
             else if ([emptied containsObject:showing]) [self refresh];
             else [self showCount];
-            [self warn:moving ? @"Some items could not be moved." : @"Some items could not be copied."
-               details:problems];
+            if (stopped) {
+                NSMutableArray *report = [NSMutableArray arrayWithObject:[NSString stringWithFormat:@"%lu of %lu %@ %@.",
+                    (unsigned long)made.count, (unsigned long)sources.count, sources.count == 1 ? @"item was" : @"items were",
+                    moving ? @"moved" : @"copied"]];
+                if (unfinished) [report addObject:[NSString stringWithFormat:@"The unfinished copy of “%@” is in the Trash.", unfinished]];
+                [report addObjectsFromArray:problems];
+                [self warn:moving ? @"The move was stopped." : @"The copy was stopped." details:report];
+            } else [self warn:moving ? @"Some items could not be moved." : @"Some items could not be copied."
+                      details:problems];
         });
     });
 }
@@ -1494,11 +1838,15 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
 }
 - (void)trash:(NSArray<NSDictionary *> *)items {
     NSMutableArray *problems = [NSMutableArray array];
+    NSMutableArray<Step *> *reverse = [NSMutableArray array];
     for (NSDictionary *item in items) {
         NSError *error = nil;
-        if (![NSFileManager.defaultManager trashItemAtURL:item[@"URL"] resultingItemURL:nil error:&error])
+        NSURL *resting = nil;
+        if (![NSFileManager.defaultManager trashItemAtURL:item[@"URL"] resultingItemURL:&resting error:&error])
             [problems addObject:error.localizedDescription];
+        else if (resting) [reverse addObject:[Step kind:StepRestore from:resting to:item[@"URL"]]];
     }
+    [self note:@"Move to Trash" steps:reverse];
     [self changed:text(session.current().path) select:nil
             title:@"Some items could not be moved to the Trash." problems:problems];
 }
@@ -1511,6 +1859,7 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
         [self warn:@"The folder could not be created." details:@[error.localizedDescription]];
         return;
     }
+    [self note:@"New Folder" steps:@[[Step kind:StepTrash from:url to:nil]]];
     [self changed:here select:@[url.lastPathComponent] title:@"" problems:nil];
     [self askRename:url folder:YES];
 }
@@ -1561,6 +1910,7 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
         [self warn:title details:@[error.localizedDescription]];
         return;
     }
+    [self note:@"Rename" steps:@[[Step kind:StepMove from:target to:url]]];
     [self changed:url.path.stringByDeletingLastPathComponent select:@[name] title:@"" problems:nil];
 }
 // Properties of one item, or of the current folder when nothing is selected.
