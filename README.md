@@ -1,23 +1,53 @@
+<p align="center">
+  <img src="docs/images/icon.png" width="112" alt="Leaf icon">
+</p>
+
 # Leaf 0.1 for macOS
 
 Leaf is a single-window folder browser with a horizontal tab strip and bookmarks bar. Start it independently or build it with an optional **Open in Leaf** command for Finder. Either way, Finder stays in charge of ordinary folder opens.
 
-This is a source prototype for local testing. The portable C++ tests run on Linux and macOS. Both application modes compile, sign and render on macOS 27 with Apple silicon. Mouse and keyboard behavior has only been checked with scripted events so far. Hands-on interaction and the Finder service still need verification on a Mac.
+![Leaf showing a Documents folder with three tabs and a bookmarks bar](docs/images/leaf-light.png)
 
 The interface follows the Chrome-style tabs and bookmarks bar that [Clover](http://en.ejie.me/) adds to Windows Explorer.
 
-## First run
+## Features
 
-Use macOS 13 or newer with Xcode Command Line Tools or Xcode installed. If needed, run `xcode-select --install` in Terminal and finish the installation first. No additional dependencies are required.
+- Tabs that keep their own history. Duplicate, reorder, close and reopen them.
+- A bookmarks bar for folders you use often. Drag a folder onto it or press ⌘D.
+- A list sorted by name, date or size, with a filter for the current folder.
+- Copy, cut, paste, rename, new folder and Move to Trash. Nothing is ever overwritten.
+- Drag and drop between folders, tabs, Finder and other apps.
+- Light and dark appearance, accent colors and other settings under ⌘,.
 
-Unzip the archive in Downloads. In Terminal run
+## Install
 
-```bash
-cd ~/Downloads/Leaf
-bash build.sh && open build/Leaf.app
-```
+Leaf is built from source on your own Mac. There is no download to install.
 
-The script tests the C++ core, compiles a native build for your current Mac architecture and signs it locally. The output is in the project's build directory. It is not a notarized distribution build. Quit Leaf before rebuilding.
+**You need** macOS 13 or newer and Apple's command line tools. If `xcode-select -p` prints a path, the tools are present. Otherwise run `xcode-select --install` and finish that installation first. No other dependencies are required.
+
+1. Get the source and build it.
+
+   ```bash
+   git clone https://github.com/KillerTonix/leaf-explorer.git
+   cd leaf-explorer
+   bash build.sh
+   ```
+
+   The script tests the C++ core, compiles a native build for your Mac's architecture and signs it locally. It ends with `Built …/build/Leaf.app (--standalone)`.
+
+2. Try it from the build folder.
+
+   ```bash
+   open build/Leaf.app
+   ```
+
+3. To keep it, run `open build` and drag Leaf.app into your Applications folder. Open it from there or from Spotlight.
+
+The build is signed for local use and is not notarized, so build it on the Mac that will run it.
+
+**Update.** Quit Leaf, then run `git pull && bash build.sh` in the project folder. Drag the new Leaf.app into Applications and choose Replace. Tabs, bookmarks and settings are kept.
+
+**Remove.** Quit Leaf and move Leaf.app to the Trash. To also forget saved tabs, bookmarks and settings, run `defaults delete local.leaf.browser`.
 
 ## Try the optional Finder command
 
@@ -32,6 +62,22 @@ Move the resulting Leaf.app to your Applications folder and open it there. Selec
 If the service is missing, check **System Settings → Keyboard → Keyboard Shortcuts → Services** under Files and Folders and enable Open in Leaf. If needed, sign out and back in after installing. Avoid keeping multiple copies with the same bundle identifier.
 
 Uncheck the service there to hide it, or quit Leaf, rebuild with `bash build.sh --standalone` and replace the installed copy with the resulting bundle. The standalone build omits the service declaration. Neither mode replaces Finder or intercepts double-clicks.
+
+## Pictures
+
+Dark appearance, sorted by date:
+
+![Leaf in dark appearance with the list sorted by date](docs/images/leaf-dark.png)
+
+Settings:
+
+<img src="docs/images/leaf-settings.png" width="413" alt="The Leaf Settings window">
+
+The pictures show a demo folder.
+
+## Status
+
+This is a source prototype for local testing. The portable C++ tests run on Linux and macOS. Both application modes compile, sign and render on macOS 27 with Apple silicon. Mouse and keyboard behavior has only been checked with scripted events so far. Hands-on interaction and the Finder service still need verification on a Mac.
 
 ## Controls
 
@@ -96,6 +142,7 @@ Uncheck the service there to hide it, or quit Leaf, rebuild with `bash build.sh 
 - `Mac/Leaf.mm` uses Objective-C++ to connect the model directly to native AppKit controls and Foundation file APIs. Background listing results are discarded if a newer navigation has started.
 - `Mac/Icon.mm` draws the app icon. The build script runs it and packs the result into the bundle.
 - `Mac/Info.plist` declares the optional folder service. The build script strips this key by default.
+- `docs/images` holds the pictures used in this README.
 - `Tests/session.cpp` covers naming rules, Unicode, Windows and network-style paths, history branching, selection after closing, duplication, history and closed-tab limits, bookmark order, restoration and randomized actions. Run `bash build.sh --test` with a C++17 compiler on Linux or macOS.
 
 Apple references include [Providing a Service](https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/SysServices/Articles/providing.html) and [Services Properties](https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/SysServices/Articles/properties.html).

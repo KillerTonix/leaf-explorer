@@ -53,6 +53,7 @@ codesign --verify --strict build/Leaf.app
 - A real drag session cannot be scripted. Test drops by calling the table's drop delegate or a view's dragging methods with a stand-in for `NSDraggingInfo`.
 - Settings apply at once through `applySettings`, which also moves the list when the bookmarks bar hides. A control in the Settings window carries its preference key as its identifier. Take the highlight color from `accentColor()`.
 - The strips have no scroll bars. One that is set to always show would take the strip's height. `layoutTabs` also places the new tab button after the last tab.
+- The README pictures live in `docs/images`. Retake them when the window changes. Use a demo folder at a neutral path so no private paths or account names appear. Leave out the Properties sheet, which shows the owner's account name.
 - Change the icon by editing the drawing in `Mac/Icon.mm`. It works on a 1024 point canvas and must stay legible at 16 pixels.
 - All clipboard access goes through `clipboard()`. Point it at a private pasteboard when testing so the user's clipboard stays untouched. `FileTable` forwards the Edit menu's cut, copy, paste and delete to the controller.
 - `sortRows` orders the listing. Folders stay first and equal values fall back to the name. `tableView:didClickTableColumn:` changes the order, keeps the selection and `HeaderCell.arrow` marks the sorted column. Size applies to files only, so folders stay in name order under it.
