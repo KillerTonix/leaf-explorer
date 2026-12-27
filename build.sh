@@ -37,7 +37,7 @@ xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -Wall -Wextra -O2 \
 "$work/icon" "$work/Leaf.iconset"
 /usr/bin/iconutil -c icns "$work/Leaf.iconset" -o "$app/Contents/Resources/Leaf.icns"
 xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -fblocks -Wall -Wextra -O2 \
-    -mmacosx-version-min=13.0 -framework Cocoa Mac/Leaf.mm -o "$app/Contents/MacOS/Leaf"
+    -mmacosx-version-min=13.0 -framework Cocoa -framework Quartz Mac/Leaf.mm -o "$app/Contents/MacOS/Leaf"
 /usr/bin/codesign --force --sign - "$app"
 /usr/bin/codesign --verify --strict "$app"
 out="$PWD/build/Leaf.app"

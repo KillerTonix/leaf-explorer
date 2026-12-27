@@ -36,6 +36,8 @@ Paste the printed path into Leaf with ⌘L and press Return. Choose checks relev
 | Open the fixture, filter for `example`, then clear the filter | Only `Example.txt` matches. Clearing restores both folders and the visible file. |
 | Toggle ⇧⌘. twice | The hidden file appears and then disappears. |
 | Click the Modified header twice, then the Size header, with a row selected | The newest item comes first, then the oldest. Size puts the largest file first. Folders stay above files, an arrow marks the sorted column and the selected item stays selected. The order survives a restart. |
+| Scroll down in a long fixture folder, select a file and type a filter. In Terminal, add, rename and remove fixture files | Each change shows within a moment without ⌘R. The selection, filter and scroll position stay. Removing the open folder shows the error, and putting it back restores the list. |
+| Select a fixture file and press Space. Press Down and Up, then Space again. Repeat with ⌘Y and with Quick Look in the right-click menu on an unselected row | The preview opens for the selection, follows the arrows and closes. The menu entry selects the row first. Space still types a space in the location and filter fields. |
 | Open a folder, then press Backspace with the list focused | Leaf goes back. Backspace still deletes text in the location and filter fields. |
 | Open Settings with ⌘,. Change appearance and accent color, hide the bookmarks bar and switch new tabs to the current folder | Each change applies at once and survives a restart. The list grows into the bookmarks row. A new tab opens the current folder. |
 | Turn on the Trash confirmation and press ⌘⌫ on a fixture file | A sheet asks first. Cancel leaves the file in place. |

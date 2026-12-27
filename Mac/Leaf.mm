@@ -1,5 +1,6 @@
 // Leaf for macOS. AppKit owns all UI and file access. Session owns navigation.
 #import <Cocoa/Cocoa.h>
+#import <Quartz/Quartz.h>
 #include "../Core/Session.hpp"
 #include "../Core/Names.hpp"
 #include <atomic>
@@ -111,6 +112,39 @@ static NSArray<NSDictionary *> *sortRows(NSArray<NSDictionary *> *rows, NSString
 }
 
 // A column header. The sorted column shows an arrow. 1 points up for ascending.
+// Reads one folder into unsorted rows. Runs off the main thread.
+static NSArray<NSDictionary *> *listFolder(NSString *p, BOOL hidden, NSError **error) {
+    NSDirectoryEnumerationOptions opts = hidden ? (NSDirectoryEnumerationOptions)0 :
+                                                  NSDirectoryEnumerationSkipsHiddenFiles;
+    NSArray *keys = @[NSURLIsDirectoryKey, NSURLIsPackageKey, NSURLFileSizeKey,
+                      NSURLContentModificationDateKey, NSURLIsSymbolicLinkKey];
+    NSURL *folder = [NSURL fileURLWithPath:p isDirectory:YES];
+    NSArray *items = [NSFileManager.defaultManager contentsOfDirectoryAtURL:folder
+              includingPropertiesForKeys:keys options:opts error:error];
+    NSMutableArray *rows = [NSMutableArray arrayWithCapacity:items.count];
+    for (NSURL *url in items) {
+        @autoreleasepool {
+            NSDictionary *props = [url resourceValuesForKeys:keys error:nullptr];
+            BOOL directory = numeric(props[NSURLIsDirectoryKey]).boolValue && !numeric(props[NSURLIsPackageKey]).boolValue;
+            if (numeric(props[NSURLIsSymbolicLinkKey]).boolValue) {
+                BOOL isDir = NO;
+                [NSFileManager.defaultManager fileExistsAtPath:url.path isDirectory:&isDir];
+                directory = isDir && ![NSWorkspace.sharedWorkspace isFilePackageAtPath:url.path];
+            }
+            NSDate *date = props[NSURLContentModificationDateKey];
+            if (![date isKindOfClass:NSDate.class]) date = nil;
+            NSNumber *bytes = numeric(props[NSURLFileSizeKey]);
+            [rows addObject:@{@"URL":url, @"Name":url.lastPathComponent, @"dir":@(directory),
+                @"when":date ?: NSDate.distantPast, @"bytes":bytes ?: @0,
+                @"Modified":date ? [NSDateFormatter localizedStringFromDate:date
+                             dateStyle:NSDateFormatterMediumStyle timeStyle:NSDateFormatterShortStyle] : @"—",
+                @"Size":directory || !bytes ? @"—" : [NSByteCountFormatter stringFromByteCount:bytes.longLongValue
+                                                                               countStyle:NSByteCountFormatterCountStyleFile]}];
+        }
+    }
+    return rows;
+}
+
 @interface HeaderCell : NSTableHeaderCell
 @property NSInteger arrow;
 @end
@@ -441,12 +475,14 @@ static NSArray<NSDictionary *> *sortRows(NSArray<NSDictionary *> *rows, NSString
         [NSApp sendAction:@selector(openSelection:) to:self.target from:self];
     // Backspace alone goes back, as in a browser. With Command it is Move to Trash.
     else if (event.keyCode == 51 && !held) [NSApp sendAction:@selector(back:) to:self.target from:self];
+    else if (event.keyCode == 49 && !held) [NSApp sendAction:@selector(quickLook:) to:self.target from:self];
     else [super keyDown:event];
 }
 @end
 
 @interface Leaf : NSObject <NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate,
-                              NSTextFieldDelegate, NSMenuDelegate, DropHost> {
+                              NSTextFieldDelegate, NSMenuDelegate, DropHost,
+                              QLPreviewPanelDataSource, QLPreviewPanelDelegate> {
     leaf::Session session;
     NSWindow *window;
     StripView *tabs, *favorites;
@@ -466,6 +502,11 @@ static NSArray<NSDictionary *> *sortRows(NSArray<NSDictionary *> *rows, NSString
     NSArray<NSString *> *cutPaths;  // Items waiting to move. Valid while the clipboard is unchanged.
     NSInteger cutChange;
     NSSet<NSString *> *pending;     // Names to select once the next listing arrives.
+    FSEventStreamRef watch;         // Reports changes to the folder on screen.
+    NSString *watched;
+    NSUInteger watchDepth;          // Path components of the watched folder, symlinks resolved.
+    BOOL loaded;                    // The folder on screen has a listing.
+    BOOL checking, stale;           // A recheck is running. Another change arrived meanwhile.
 }
 - (void)refresh;
 - (void)openRow:(NSInteger)row inTab:(BOOL)newTab;
@@ -479,7 +520,13 @@ static NSArray<NSDictionary *> *sortRows(NSArray<NSDictionary *> *rows, NSString
 - (void)rename:(NSURL *)url to:(NSString *)entry;
 - (BOOL)cutPending;
 - (void)redrawRows;
+- (void)folderEvents:(NSArray<NSString *> *)paths flags:(const FSEventStreamEventFlags *)flags count:(size_t)count;
 @end
+
+static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void *paths,
+                          const FSEventStreamEventFlags flags[], const FSEventStreamEventId[]) {
+    [(__bridge Leaf *)info folderEvents:(__bridge NSArray *)paths flags:flags count:count];
+}
 
 @implementation Leaf
 - (NSMenu *)menu:(NSString *)title {
@@ -500,6 +547,7 @@ static NSArray<NSDictionary *> *sortRows(NSArray<NSDictionary *> *rows, NSString
     command(file, @"Duplicate Tab", self, @selector(duplicate:), @"k");
     command(file, @"Open Folder…", self, @selector(choose:), @"o");
     command(file, @"Open Selected Item", self, @selector(openSelection:), @"\uF701");
+    command(file, @"Quick Look", self, @selector(quickLook:), @"y");
     command(file, @"Close Tab", self, @selector(closeCurrent:), @"w");
     command(file, @"Reopen Closed Tab", self, @selector(reopen:), @"t").keyEquivalentModifierMask = shifted;
     [file addItem:NSMenuItem.separatorItem];
@@ -856,57 +904,115 @@ static NSArray<NSDictionary *> *sortRows(NSArray<NSDictionary *> *rows, NSString
     status.stringValue = @"Loading folder…";
     status.toolTip = nil;
     NSUInteger request = ++generation;
+    loaded = NO;
+    [self watch:p];
     NSString *orderKey = sortKey;
-    BOOL orderUp = sortUp;
-    NSDirectoryEnumerationOptions opts = showHidden ? (NSDirectoryEnumerationOptions)0 :
-                                                      NSDirectoryEnumerationSkipsHiddenFiles;
+    BOOL orderUp = sortUp, hidden = showHidden;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
         @autoreleasepool {
             NSError *error = nil;
-            NSArray *keys = @[NSURLIsDirectoryKey, NSURLIsPackageKey, NSURLFileSizeKey,
-                              NSURLContentModificationDateKey, NSURLIsSymbolicLinkKey];
-            NSURL *folder = [NSURL fileURLWithPath:p isDirectory:YES];
-            NSArray *items = [NSFileManager.defaultManager contentsOfDirectoryAtURL:folder
-                      includingPropertiesForKeys:keys options:opts error:&error];
-            NSMutableArray *rows = [NSMutableArray arrayWithCapacity:items.count];
-            for (NSURL *url in items) {
-                @autoreleasepool {
-                    NSDictionary *props = [url resourceValuesForKeys:keys error:nullptr];
-                    BOOL directory = numeric(props[NSURLIsDirectoryKey]).boolValue && !numeric(props[NSURLIsPackageKey]).boolValue;
-                    if (numeric(props[NSURLIsSymbolicLinkKey]).boolValue) {
-                        BOOL isDir = NO;
-                        [NSFileManager.defaultManager fileExistsAtPath:url.path isDirectory:&isDir];
-                        directory = isDir && ![NSWorkspace.sharedWorkspace isFilePackageAtPath:url.path];
-                    }
-                    NSDate *date = props[NSURLContentModificationDateKey];
-                    if (![date isKindOfClass:NSDate.class]) date = nil;
-                    NSNumber *bytes = numeric(props[NSURLFileSizeKey]);
-                    [rows addObject:@{@"URL":url, @"Name":url.lastPathComponent, @"dir":@(directory),
-                        @"when":date ?: NSDate.distantPast, @"bytes":bytes ?: @0,
-                        @"Modified":date ? [NSDateFormatter localizedStringFromDate:date
-                                     dateStyle:NSDateFormatterMediumStyle timeStyle:NSDateFormatterShortStyle] : @"—",
-                        @"Size":directory || !bytes ? @"—" : [NSByteCountFormatter stringFromByteCount:bytes.longLongValue
-                                                                                       countStyle:NSByteCountFormatterCountStyleFile]}];
-                }
-            }
-            NSArray<NSDictionary *> *ordered = sortRows(rows, orderKey, orderUp);
+            NSArray<NSDictionary *> *ordered = sortRows(listFolder(p, hidden, &error), orderKey, orderUp);
             dispatch_async(dispatch_get_main_queue(), ^{
                 // A later navigation may have completed while a network volume was responding.
                 if (request != self->generation) return;
-                if (error) {
-                    self->status.stringValue = [NSString stringWithFormat:@"Cannot open folder. %@  Retry with ⌘R.", error.localizedDescription];
-                    self->status.toolTip = self->status.stringValue;
-                    return;
-                }
+                if (error) { [self failed:error]; return; }
                 // The sort may have changed while the folder was loading.
                 BOOL current = [orderKey isEqual:self->sortKey] && orderUp == self->sortUp;
                 self->all = current ? ordered : sortRows(ordered, self->sortKey, self->sortUp);
+                self->loaded = YES;
                 [self filterRows];
             });
         }
     });
 }
-- (void)filterRows {
+- (void)failed:(NSError *)error {
+    all = visible = @[];
+    [table deselectAll:nil];
+    [table reloadData];
+    status.stringValue = [NSString stringWithFormat:@"Cannot open folder. %@  Retry with ⌘R.", error.localizedDescription];
+    status.toolTip = status.stringValue;
+}
+// Watch the folder on screen so the list follows changes made elsewhere. FSEvents holds no
+// file handle, so a watched volume can still be ejected.
+- (void)watch:(NSString *)p {
+    if (watch && [p isEqual:watched]) return;
+    if (watch) {
+        FSEventStreamStop(watch);
+        FSEventStreamInvalidate(watch);
+        FSEventStreamRelease(watch);
+        watch = NULL;
+    }
+    watched = p;
+    if (!p.length) return;
+    // Events carry resolved paths, so depth is counted on the resolved folder.
+    char real[PATH_MAX];
+    NSString *resolved = realpath(p.fileSystemRepresentation, real) ?
+        [NSFileManager.defaultManager stringWithFileSystemRepresentation:real length:strlen(real)] : p;
+    watchDepth = resolved.pathComponents.count;
+    FSEventStreamContext context = {0, (__bridge void *)self, NULL, NULL, NULL};
+    watch = FSEventStreamCreate(NULL, folderChanged, &context, (__bridge CFArrayRef)@[p],
+        kFSEventStreamEventIdSinceNow, 0.3, kFSEventStreamCreateFlagUseCFTypes |
+        kFSEventStreamCreateFlagWatchRoot | kFSEventStreamCreateFlagNoDefer);
+    if (!watch) return;
+    FSEventStreamSetDispatchQueue(watch, dispatch_get_main_queue());
+    if (FSEventStreamStart(watch)) return;
+    FSEventStreamInvalidate(watch);
+    FSEventStreamRelease(watch);
+    watch = NULL;
+}
+// The stream reports the whole tree below the folder. Only the folder itself and its direct
+// children can alter a row. A child folder's own change moves its date.
+- (void)folderEvents:(NSArray<NSString *> *)paths flags:(const FSEventStreamEventFlags *)flags count:(size_t)count {
+    const FSEventStreamEventFlags wide = kFSEventStreamEventFlagRootChanged | kFSEventStreamEventFlagMustScanSubDirs;
+    for (size_t i = 0; i < count && i < paths.count; i++) {
+        NSString *each = paths[i];
+        while (each.length > 1 && [each hasSuffix:@"/"]) each = [each substringToIndex:each.length - 1];
+        if ((flags[i] & wide) || each.pathComponents.count <= watchDepth + 1) {
+            [self recheck];
+            return;
+        }
+    }
+}
+// Read the folder on screen again without disturbing the filter, the selection or the scroll
+// position. Changes that arrive during a read are folded into one more read.
+- (void)recheck {
+    if (checking) { stale = YES; return; }
+    checking = YES;
+    NSString *p = text(session.current().path);
+    NSUInteger request = ++generation;
+    BOOL hidden = showHidden;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
+        @autoreleasepool {
+            NSError *error = nil;
+            NSArray<NSDictionary *> *rows = listFolder(p, hidden, &error);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self->checking = NO;
+                BOOL again = self->stale;
+                self->stale = NO;
+                if (request == self->generation) {
+                    if (error) [self failed:error];
+                    else [self adopt:sortRows(rows, self->sortKey, self->sortUp)];
+                }
+                if (again) [self recheck];
+            });
+        }
+    });
+}
+- (void)adopt:(NSArray<NSDictionary *> *)rows {
+    if (loaded && [rows isEqualToArray:all]) return;
+    BOOL keep = loaded; // A recheck that overtook the first load behaves like that load.
+    if (keep && !pending) {
+        NSArray *chosen = [[self targets:nil] valueForKey:@"Name"];
+        if (chosen.count) pending = [NSSet setWithArray:chosen];
+    }
+    all = rows;
+    loaded = YES;
+    status.toolTip = nil;
+    [self filterRowsKeeping:keep];
+}
+- (void)filterRows { [self filterRowsKeeping:NO]; }
+// With keep the list stays where it is scrolled. Otherwise it returns to the top or to the selection.
+- (void)filterRowsKeeping:(BOOL)keep {
     NSString *q = filter.stringValue;
     visible = q.length ? [all filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:
         ^BOOL(NSDictionary *row, NSDictionary *) {
@@ -914,7 +1020,7 @@ static NSArray<NSDictionary *> *sortRows(NSArray<NSDictionary *> *rows, NSString
         }]] : all;
     [table deselectAll:nil];
     [table reloadData];
-    if (visible.count) [table scrollRowToVisible:0];
+    if (!keep && visible.count) [table scrollRowToVisible:0];
     if (pending) {
         NSIndexSet *rows = [visible indexesOfObjectsPassingTest:^BOOL(NSDictionary *row, NSUInteger, BOOL *) {
             return [self->pending containsObject:row[@"Name"]];
@@ -922,7 +1028,7 @@ static NSArray<NSDictionary *> *sortRows(NSArray<NSDictionary *> *rows, NSString
         pending = nil;
         if (rows.count) {
             [table selectRowIndexes:rows byExtendingSelection:NO];
-            [table scrollRowToVisible:rows.firstIndex];
+            if (!keep) [table scrollRowToVisible:rows.firstIndex];
         }
     }
     [self showCount];
@@ -1103,7 +1209,8 @@ static NSArray<NSDictionary *> *sortRows(NSArray<NSDictionary *> *rows, NSString
     }
     if (single) add(@"Open", @selector(openFromMenu:));
     if (folder) add(@"Open in New Tab", @selector(openInTabFromMenu:));
-    if (single) rule();
+    add(@"Quick Look", @selector(quickLook:));
+    rule();
     add(@"Cut", @selector(cutItems:));
     add(@"Copy", @selector(copyItems:));
     add(@"Paste", @selector(pasteItems:)).enabled = holdsFiles(clipboard());
@@ -1407,6 +1514,62 @@ static NSArray<NSDictionary *> *sortRows(NSArray<NSDictionary *> *rows, NSString
     });
 }
 - (void)openSelection:(id)sender { [self openRow:table.selectedRow inTab:NO]; }
+// Quick Look previews the selection. Space or ⌘Y opens and closes the panel. The panel finds
+// this object through the responder chain.
+- (void)quickLook:(id)sender {
+    if (QLPreviewPanel.sharedPreviewPanelExists && QLPreviewPanel.sharedPreviewPanel.isVisible) {
+        [QLPreviewPanel.sharedPreviewPanel orderOut:nil];
+        return;
+    }
+    NSArray<NSDictionary *> *items = [self targets:sender];
+    if (!items.count) { NSBeep(); return; }
+    // An item chosen from the right-click menu may not be selected yet.
+    if ([sender isKindOfClass:NSMenuItem.class] && [[sender representedObject] isKindOfClass:NSArray.class]) {
+        NSIndexSet *rows = [visible indexesOfObjectsPassingTest:^BOOL(NSDictionary *row, NSUInteger, BOOL *) {
+            return [items containsObject:row];
+        }];
+        if (!rows.count) { NSBeep(); return; }
+        if (![rows isEqualToIndexSet:table.selectedRowIndexes]) [table selectRowIndexes:rows byExtendingSelection:NO];
+    }
+    [window makeFirstResponder:table];
+    [QLPreviewPanel.sharedPreviewPanel makeKeyAndOrderFront:nil];
+}
+- (BOOL)acceptsPreviewPanelControl:(QLPreviewPanel *)panel { return YES; }
+- (void)beginPreviewPanelControl:(QLPreviewPanel *)panel {
+    panel.dataSource = self;
+    panel.delegate = self;
+}
+- (void)endPreviewPanelControl:(QLPreviewPanel *)panel {}
+- (NSInteger)numberOfPreviewItemsInPreviewPanel:(QLPreviewPanel *)panel { return [self targets:nil].count; }
+- (id<QLPreviewItem>)previewPanel:(QLPreviewPanel *)panel previewItemAtIndex:(NSInteger)i {
+    NSArray<NSDictionary *> *items = [self targets:nil];
+    return i >= 0 && (NSUInteger)i < items.count ? items[i][@"URL"] : nil;
+}
+// Up and Down keep moving through the list while the panel has the keyboard.
+- (BOOL)previewPanel:(QLPreviewPanel *)panel handleEvent:(NSEvent *)event {
+    if (event.type != NSEventTypeKeyDown || (event.keyCode != 125 && event.keyCode != 126)) return NO;
+    [table keyDown:event];
+    return YES;
+}
+// The panel grows out of the row's icon.
+- (NSRect)previewPanel:(QLPreviewPanel *)panel sourceFrameOnScreenForPreviewItem:(id<QLPreviewItem>)item {
+    NSUInteger row = [visible indexOfObjectPassingTest:^BOOL(NSDictionary *each, NSUInteger, BOOL *) {
+        return [each[@"URL"] isEqual:item];
+    }];
+    if (row == NSNotFound || !NSIntersectsRect([table rectOfRow:row], table.visibleRect)) return NSZeroRect;
+    NSTableCellView *cell = [table viewAtColumn:0 row:row makeIfNecessary:NO];
+    NSView *icon = cell.imageView;
+    return icon ? [window convertRectToScreen:[icon convertRect:icon.bounds toView:nil]] : NSZeroRect;
+}
+- (void)showLooks {
+    if (QLPreviewPanel.sharedPreviewPanelExists && QLPreviewPanel.sharedPreviewPanel.isVisible)
+        [QLPreviewPanel.sharedPreviewPanel reloadData];
+}
+// A reload clears and restores the selection, so the panel is told once the list has settled.
+- (void)tableViewSelectionDidChange:(NSNotification *)note {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(showLooks) object:nil];
+    [self performSelector:@selector(showLooks) withObject:nil afterDelay:0];
+}
 - (void)doubleClick:(id)sender {
     NSEvent *event = NSApp.currentEvent;
     if (table.clickedRow >= 0) {
@@ -1461,6 +1624,9 @@ static NSArray<NSDictionary *> *sortRows(NSArray<NSDictionary *> *rows, NSString
     NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
     if (item.action == @selector(hidden:)) item.state = [prefs boolForKey:@"hidden"];
     if (item.action == @selector(bookmarksBar:)) item.state = [prefs boolForKey:@"bookmarksBar"];
+    if (item.action == @selector(quickLook:))
+        return [self targets:nil].count > 0 ||
+               (QLPreviewPanel.sharedPreviewPanelExists && QLPreviewPanel.sharedPreviewPanel.isVisible);
     return YES;
 }
 - (void)newTab:(id)sender {

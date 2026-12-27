@@ -10,7 +10,7 @@ Quit a running Leaf with ⌘Q before rebuilding. A launch can otherwise bring an
 bash build.sh --standalone && open build/Leaf.app
 ```
 
-The script runs the portable suite, prepares the bundle, removes the service declaration in standalone mode, validates the plist, draws the icon with `Mac/Icon.mm`, compiles `Mac/Leaf.mm`, signs locally and verifies the signature. Check that a window opens with a centered title, tab strip, editable address, bookmarks, folder listing and status line. Use ⌘L to open a test folder. Follow [Tests/AGENTS.md](../Tests/AGENTS.md) to verify interaction.
+The script runs the portable suite, prepares the bundle, removes the service declaration in standalone mode, validates the plist, draws the icon with `Mac/Icon.mm`, compiles `Mac/Leaf.mm` against Cocoa and Quartz, signs locally and verifies the signature. Check that a window opens with a centered title, tab strip, editable address, bookmarks, folder listing and status line. Use ⌘L to open a test folder. Follow [Tests/AGENTS.md](../Tests/AGENTS.md) to verify interaction.
 
 If the window fails to appear, quit any running copy and launch the executable in the foreground to capture diagnostics.
 
@@ -57,6 +57,8 @@ codesign --verify --strict build/Leaf.app
 - Change the icon by editing the drawing in `Mac/Icon.mm`. It works on a 1024 point canvas and must stay legible at 16 pixels.
 - All clipboard access goes through `clipboard()`. Point it at a private pasteboard when testing so the user's clipboard stays untouched. `FileTable` forwards the Edit menu's cut, copy, paste and delete to the controller.
 - `sortRows` orders the listing. Folders stay first and equal values fall back to the name. `tableView:didClickTableColumn:` changes the order, keeps the selection and `HeaderCell.arrow` marks the sorted column. Size applies to files only, so folders stay in name order under it.
+- `listFolder` reads a folder for both `refresh` and `recheck`. `refresh` is a navigation. It clears the filter and selection and starts `watch:`, an FSEvents stream on the folder on screen. `recheck` runs when that stream reports the folder or a direct child. `adopt:` then swaps the rows only if they differ and keeps the filter, selection and scroll position. Both bump `generation`, so `loaded` tells `adopt:` whether it overtook a first load.
+- Quick Look uses the shared `QLPreviewPanel`. The panel finds the controller through the responder chain, reads the selection through `targets:` and is reloaded from `tableViewSelectionDidChange:`. `quickLook:` toggles it from Space, ⌘Y and the right-click menu. Only Up and Down are passed from the panel to the list.
 - Bind Previous Tab to the back-tab character. A tab key equivalent ignores Shift and Next Tab would claim it.
 - Keep controls, shortcuts and action wiring in `Mac/Leaf.mm`. Route tab state changes through `leaf::Session`. Keep the horizontal tab and bookmark strips usable in narrow windows.
 - Use the main thread for AppKit updates. Enumerate folders off the main thread. In `refresh`, compare the request generation before applying results or errors. Keep missing or denied locations recoverable with Back and Reload.

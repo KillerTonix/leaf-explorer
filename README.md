@@ -14,7 +14,8 @@ The interface follows the Chrome-style tabs and bookmarks bar that [Clover](http
 
 - Tabs that keep their own history. Duplicate, reorder, close and reopen them.
 - A bookmarks bar for folders you use often. Drag a folder onto it or press ⌘D.
-- A list sorted by name, date or size, with a filter for the current folder.
+- A list sorted by name, date or size, with a filter for the current folder. It follows changes made in other apps.
+- Quick Look previews with Space.
 - Copy, cut, paste, rename, new folder and Move to Trash. Nothing is ever overwritten.
 - Drag and drop between folders, tabs, Finder and other apps.
 - Light and dark appearance, accent colors and other settings under ⌘,.
@@ -88,6 +89,7 @@ This is a source prototype for local testing. The portable C++ tests run on Linu
 | Switch tabs | Control-Tab / Control-Shift-Tab |
 | Open folder or file | Double-click, or select and press Return or ⌘↓ |
 | Open folder in another tab | Middle-click or ⌘-double-click |
+| Preview with Quick Look | Select items and press Space or ⌘Y. Up and Down move through the list while the preview is open. Space closes it |
 | Item menu | Right-click a file or folder for Open, Cut, Copy, Paste, Rename, Move to Trash, Show in Finder, Copy Path and Properties. Folders add Open in New Tab and Add to Bookmarks |
 | Folder menu | Right-click empty space below the list for New Folder, Paste, Reload, Show in Finder and Properties |
 | Select several items | ⌘-click or Shift-click. ⌘A selects all |
@@ -109,7 +111,7 @@ This is a source prototype for local testing. The portable C++ tests run on Linu
 | Scroll long strips | Swipe horizontally or use Shift and the mouse wheel |
 | Filter names in the current folder | ⌘F. Escape clears the filter |
 | Sort the list | Click the Name, Modified or Size header. Click it again to reverse the order. Folders stay above files |
-| Show hidden files / reload | ⇧⌘. / ⌘R |
+| Show hidden files / reload | ⇧⌘. / ⌘R. The list also updates by itself when the folder changes |
 | Show or hide the bookmarks bar | ⇧⌘B |
 | Settings | ⌘, for appearance, accent color, where new tabs open, the bookmarks bar, hidden files, double-click to go up and a Trash confirmation |
 | Reveal selected item or current folder in Finder | ⇧⌘R |
@@ -123,7 +125,8 @@ This is a source prototype for local testing. The portable C++ tests run on Linu
 - Opening a file or an application hands it to macOS. Only open items you trust.
 - Open folder paths, active tab and bookmarks are kept as plain paths in local preferences under `local.leaf.browser`. These may include network share names. The window position and your settings are saved there too. The first launch adds bookmarks for Home, Desktop, Documents, Downloads and /Volumes. History and the last 30 closed tabs last only for this run. Closing the last tab quits and retains that location for the next launch.
 - Leaf lists folders you choose and may trigger macOS folder access prompts. It does not require Accessibility or Full Disk Access. A denied or missing folder stays in its tab. Navigate back or reconnect the drive and reload.
-- Connect SMB shares in Finder first. Browse them through /Volumes. The filter searches the current listing only. Folder changes require a reload.
+- Connect SMB shares in Finder first. Browse them through /Volumes. The filter searches the current listing only.
+- The list follows the folder on screen. Items added, removed or renamed elsewhere appear within a moment, and the selection, filter and scroll position stay put. Changes made on a network share by another computer may not be reported. Reload with ⌘R to see them.
 - Tabs shrink as more open and the strip scrolls once they reach their minimum width. Dates and sizes follow your macOS language and region settings.
 - Tab pinning, dragging a tab out into its own window, nested bookmarks, automatic interception of opens and a Windows interface are outside this first prototype.
 
