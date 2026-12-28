@@ -33,7 +33,7 @@ Leaf needs macOS 13 or newer. Download the app, or build it from source.
 
 ### Download
 
-1. Get `Leaf-0.1.0.zip` from the [latest release](https://github.com/KillerTonix/leaf-explorer/releases/latest). It runs on Apple silicon and Intel Macs.
+1. Get `Leaf-0.2.0.zip` from the [latest release](https://github.com/KillerTonix/leaf-explorer/releases/latest). It runs on Apple silicon and Intel Macs.
 2. Unzip it and drag Leaf.app into your Applications folder.
 3. Open Leaf. The first time, macOS stops it because the app is not notarized by Apple. Open **System Settings → Privacy & Security**, scroll to the message about Leaf and choose **Open Anyway**. Alternatively run
 
@@ -41,7 +41,7 @@ Leaf needs macOS 13 or newer. Download the app, or build it from source.
    xattr -dr com.apple.quarantine /Applications/Leaf.app
    ```
 
-The release is built from this source by `build.sh` and signed without an Apple developer identity. Only override the warning for a copy you downloaded from this page. The release notes list the file's SHA-256 checksum. Compare it with `shasum -a 256 Leaf-0.1.0.zip`.
+The release is built from this source by `build.sh` and signed without an Apple developer identity. Only override the warning for a copy you downloaded from this page. The release notes list the file's SHA-256 checksum. Compare it with `shasum -a 256 Leaf-0.2.0.zip`.
 
 ### Build from source
 
