@@ -13,7 +13,8 @@
 #include <memory>
 
 static const CGFloat kTabWidth = 184, kTabMinWidth = 128, kTabGap = 4, kTabHeight = 32;
-static const CGFloat kPaneWidth = 264;        // The preview pane.
+static const CGFloat kPaneWidth = 264;        // The preview pane, until its edge is dragged.
+static const CGFloat kPaneMin = 200, kListMin = 535; // The least the pane and the listing beside it keep.
 static const NSUInteger kSearchLimit = 5000;  // A search in subfolders shows this many results.
 typedef std::shared_ptr<std::atomic<bool>> StopFlag; // Set to end background work that is no longer wanted.
 
@@ -1154,6 +1155,43 @@ FILE_COMMANDS
 }
 @end
 
+// The edge between the listing and the preview pane. Dragging it gives the pane another width
+// and a double-click returns the usual one. It draws the dividing line and is wider than that
+// line, so it is easy to catch.
+@interface PaneEdge : NSView
+@property (copy) CGFloat (^width)(void);                // The pane's width now.
+@property (copy) void (^drag)(CGFloat width, BOOL done);
+@end
+@implementation PaneEdge {
+    CGFloat from, began;
+    BOOL held, moved;
+}
+- (void)drawRect:(NSRect)dirty {
+    [lineColor() setFill];
+    NSRectFill(NSMakeRect(2, 0, 1, NSHeight(self.bounds)));
+}
+- (void)resetCursorRects { [self addCursorRect:self.bounds cursor:NSCursor.resizeLeftRightCursor]; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+- (void)mouseDown:(NSEvent *)event {
+    held = event.clickCount == 1;
+    moved = NO;
+    if (event.clickCount == 2) { self.drag(kPaneWidth, YES); return; }
+    from = event.locationInWindow.x;
+    began = self.width();
+}
+- (void)mouseDragged:(NSEvent *)event {
+    if (!held) return;
+    moved = YES;
+    self.drag(began + from - event.locationInWindow.x, NO);
+}
+- (void)mouseUp:(NSEvent *)event {
+    // A click that did not travel leaves the width alone.
+    if (held && moved) self.drag(began + from - event.locationInWindow.x, YES);
+    held = NO;
+}
+@end
+
 @interface Leaf : NSObject <NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate,
                               NSCollectionViewDataSource, NSCollectionViewDelegate,
                               NSTextFieldDelegate, NSMenuDelegate, DropHost, ChangeHistory,
@@ -1196,7 +1234,8 @@ FILE_COMMANDS
     FileGrid *grid;
     CGFloat iconSide;               // The edge of a picture in the icon view.
     PaneView *pane;                 // The preview pane on the right.
-    NSBox *paneRule;
+    PaneEdge *paneEdge;
+    CGFloat paneWide;               // The width the pane was given. A narrow window shows less.
     NSUInteger paneRun;             // Counts what the pane shows, so late answers are dropped.
     QLThumbnailGenerationRequest *paneAsking;
     NSMutableArray<NSArray<NSString *> *> *paneFacts;
@@ -1578,9 +1617,18 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
     pane.autoresizingMask = NSViewMinXMargin | NSViewHeightSizable;
     pane.hidden = YES;
     [root addSubview:pane];
-    paneRule = [self line:NSMakeRect(W - kPaneWidth - 1, 31, 1, NSHeight(list.frame)) mask:0];
-    paneRule.autoresizingMask = pane.autoresizingMask;
-    paneRule.hidden = YES;
+    paneWide = MAX(kPaneMin, [NSUserDefaults.standardUserDefaults doubleForKey:@"paneWidth"]);
+    paneEdge = [[PaneEdge alloc] initWithFrame:NSMakeRect(W - kPaneWidth - 3, 31, 8, NSHeight(list.frame))];
+    paneEdge.autoresizingMask = pane.autoresizingMask;
+    paneEdge.hidden = YES;
+    paneEdge.width = ^{ return [weakSelf paneWidth]; };
+    paneEdge.drag = ^(CGFloat width, BOOL done) { [weakSelf dragPane:width done:done]; };
+    [root addSubview:paneEdge];
+    // The pane gives way when the window narrows, and its picture is made again for a new size.
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(placePane)
+                                               name:NSWindowDidResizeNotification object:window];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(showPane)
+                                               name:NSWindowDidEndLiveResizeNotification object:window];
     sizer = dispatch_queue_create("local.leaf.sizes", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
     sizes = [NSMutableDictionary dictionary];
     sizeDue = [NSMutableDictionary dictionary];
@@ -1635,7 +1683,8 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
         [NSHomeDirectory() stringByAppendingPathComponent:@"Desktop"],
         [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"],
         [NSHomeDirectory() stringByAppendingPathComponent:@"Downloads"], @"/Volumes"];
-    [prefs registerDefaults:@{@"bookmarksBar":@YES, @"emptyGoesUp":@YES, @"iconSize":@1}];
+    [prefs registerDefaults:@{@"bookmarksBar":@YES, @"emptyGoesUp":@YES, @"iconSize":@1,
+                               @"paneWidth":@(kPaneWidth)}];
     NSString *savedKey = [prefs stringForKey:@"sortKey"];
     sortKey = [@[@"Modified", @"Size"] containsObject:savedKey] ? savedKey : @"Name";
     sortUp = [prefs objectForKey:@"sortAscending"] ? [prefs boolForKey:@"sortAscending"] : YES;
@@ -2060,18 +2109,42 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
     [self showCount];
     [self selectionChanged];
 }
+// What items weigh together: files by their size and folders once they have been added up.
+// Nil when none of them has a known size.
+- (NSString *)weightOf:(NSArray<NSDictionary *> *)items {
+    long long sum = 0;
+    NSUInteger known = 0, unknown = 0;
+    for (NSDictionary *item in items) {
+        NSNumber *held = holdsTree(item) ? [self weights][[item[@"URL"] path]] : item[@"bytes"];
+        if (held) {
+            sum += held.longLongValue;
+            known++;
+        } else if (holdsTree(item)) unknown++;
+    }
+    if (!known) return nil;
+    NSString *amount = [NSByteCountFormatter stringFromByteCount:sum countStyle:NSByteCountFormatterCountStyleFile];
+    return unknown ? [amount stringByAppendingString:@" without folders"] : amount;
+}
 - (void)showCount {
     if (status.toolTip) return; // The folder failed to load and its error stays up.
     size_t open = session.tabs().size();
     NSString *here = nameOf(text(session.current().path));
+    // The selection adds its count and size.
+    NSString *picked = @"";
+    NSIndexSet *rows = [self chosen];
+    if (rows.count && rows.lastIndex < visible.count) {
+        NSString *weight = [self weightOf:[visible objectsAtIndexes:rows]];
+        picked = [NSString stringWithFormat:@"   •   %lu selected%@", (unsigned long)rows.count,
+                  weight ? [@", " stringByAppendingString:weight] : @""];
+    }
     if (searching && seeking)
-        status.stringValue = [NSString stringWithFormat:@"Searching “%@” and its subfolders…   %lu found",
-            here, (unsigned long)visible.count];
+        status.stringValue = [NSString stringWithFormat:@"Searching “%@” and its subfolders…   %lu found%@",
+            here, (unsigned long)visible.count, picked];
     else if (searching)
-        status.stringValue = [NSString stringWithFormat:@"%lu found in “%@” and its subfolders%@   •   Esc returns to the folder",
-            (unsigned long)visible.count, here, searchCapped ? @", the first ones only" : @""];
-    else status.stringValue = [NSString stringWithFormat:@"%lu of %lu items%@   •   %zu %@",
-        (unsigned long)visible.count, (unsigned long)all.count,
+        status.stringValue = [NSString stringWithFormat:@"%lu found in “%@” and its subfolders%@%@   •   Esc returns to the folder",
+            (unsigned long)visible.count, here, searchCapped ? @", the first ones only" : @"", picked];
+    else status.stringValue = [NSString stringWithFormat:@"%lu of %lu items%@%@   •   %zu %@",
+        (unsigned long)visible.count, (unsigned long)all.count, picked,
         filter.stringValue.length ? @"   •   Return searches subfolders" : @"", open, open == 1 ? @"tab" : @"tabs"];
 }
 // Search in subfolders. Typing in the filter narrows the folder on screen. Return carries the
@@ -3110,6 +3183,7 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
     if (QLPreviewPanel.sharedPreviewPanelExists && QLPreviewPanel.sharedPreviewPanel.isVisible)
         [QLPreviewPanel.sharedPreviewPanel reloadData];
     [self showPane];
+    if (loaded) [self showCount]; // The status bar counts the selection. A folder still loading says so.
 }
 // A reload clears and restores the selection, so the Quick Look panel and the preview pane are
 // told once the view has settled.
@@ -3132,9 +3206,6 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
     NSDictionary *pictured = nil; // The one file whose own picture is wanted.
     NSImage *image = symbol(@"folder.fill", @"Folder", side * 0.55);
     NSColor *tint = accentColor();
-    auto amount = [](long long bytes) {
-        return [NSByteCountFormatter stringFromByteCount:bytes countStyle:NSByteCountFormatterCountStyleFile];
-    };
     if (items.count == 1) {
         NSDictionary *item = items[0];
         NSURL *url = item[@"URL"];
@@ -3178,14 +3249,8 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
         });
     } else if (items.count > 1) {
         name = [NSString stringWithFormat:@"%lu items", (unsigned long)items.count];
-        long long sum = 0;
-        NSUInteger unknown = 0;
-        for (NSDictionary *item in items) {
-            NSNumber *held = holdsTree(item) ? [self weights][[item[@"URL"] path]] : item[@"bytes"];
-            if (held) sum += held.longLongValue;
-            else if (holdsTree(item)) unknown++;
-        }
-        [paneFacts addObject:@[@"Size", unknown ? [amount(sum) stringByAppendingString:@" without folders"] : amount(sum)]];
+        NSString *weight = [self weightOf:items];
+        if (weight) [paneFacts addObject:@[@"Size", weight]];
         image = symbol(@"square.on.square", @"Several items", side * 0.5);
         tint = NSColor.secondaryLabelColor;
     } else {
@@ -3295,6 +3360,33 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
 }
 
 // Settings live in the same preferences as the session. Every change applies at once.
+// The pane keeps the width it was given while the window has room for it. In a narrow window
+// it gives way to the listing, down to its smallest width.
+- (CGFloat)paneWidth {
+    return round(MAX(kPaneMin, MIN(paneWide, NSWidth(window.contentView.bounds) - kListMin - 1)));
+}
+// The listing and the preview pane share the width of the window.
+- (void)placePane {
+    NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
+    BOOL bar = [prefs boolForKey:@"bookmarksBar"], side = [prefs boolForKey:@"previewPane"];
+    NSRect bounds = window.contentView.bounds;
+    CGFloat edge = NSHeight(bounds) - topInset - (bar ? 124 : 86) - 1;
+    CGFloat wide = side ? [self paneWidth] : 0, width = NSWidth(bounds) - (side ? wide + 1 : 0);
+    NSRect body = NSMakeRect(0, 31, width, edge - 31);
+    if (!NSEqualRects(list.frame, body)) list.frame = body;
+    if (!NSEqualRects(gridBox.frame, body)) gridBox.frame = body;
+    // The edge reaches two points over the listing and five into the pane.
+    paneEdge.frame = NSMakeRect(width - 2, 31, 8, edge - 31);
+    pane.frame = NSMakeRect(width + 1, 31, wide, edge - 31);
+    pane.hidden = paneEdge.hidden = !side;
+}
+- (void)dragPane:(CGFloat)width done:(BOOL)done {
+    paneWide = MAX(kPaneMin, MIN(width, NSWidth(window.contentView.bounds) - kListMin - 1));
+    [self placePane];
+    if (!done) return;
+    [NSUserDefaults.standardUserDefaults setDouble:paneWide forKey:@"paneWidth"];
+    [self showPane]; // The picture is made again for its new size.
+}
 - (void)applySettings {
     NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
     NSInteger look = [prefs integerForKey:@"appearance"];
@@ -3317,7 +3409,7 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
     // The bookmarks bar gives its row to the list when hidden. The preview pane takes its width
     // from the list, so the window must be wide enough for both.
     BOOL bar = [prefs boolForKey:@"bookmarksBar"], side = [prefs boolForKey:@"previewPane"];
-    window.contentMinSize = NSMakeSize(side ? 800 : 680, 420);
+    window.contentMinSize = NSMakeSize(side ? kListMin + 1 + kPaneMin : 680, 420);
     CGFloat narrow = window.contentMinSize.width - NSWidth(window.contentView.bounds);
     if (narrow > 0) {
         NSRect frame = window.frame;
@@ -3325,16 +3417,11 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
         [window setFrame:frame display:YES];
     }
     NSRect bounds = window.contentView.bounds;
-    CGFloat edge = NSHeight(bounds) - topInset - (bar ? 124 : 86) - 1;
-    CGFloat width = NSWidth(bounds) - (side ? kPaneWidth + 1 : 0);
     favorites.hidden = !bar;
-    listRule.frame = NSMakeRect(0, edge, NSWidth(bounds), 1);
-    list.frame = gridBox.frame = NSMakeRect(0, 31, width, edge - 31);
+    listRule.frame = NSMakeRect(0, NSHeight(bounds) - topInset - (bar ? 124 : 86) - 1, NSWidth(bounds), 1);
     list.hidden = icons;
     gridBox.hidden = !icons;
-    paneRule.frame = NSMakeRect(width, 31, 1, edge - 31);
-    pane.frame = NSMakeRect(width + 1, 31, kPaneWidth, edge - 31);
-    pane.hidden = paneRule.hidden = !side;
+    [self placePane];
     if (kept) {
         [self reloadList];
         if (kept.count) {

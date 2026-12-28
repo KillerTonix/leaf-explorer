@@ -15,7 +15,8 @@ The interface follows the Chrome-style tabs and bookmarks bar that [Clover](http
 - Tabs that keep their own history. Duplicate, reorder, close and reopen them.
 - A bookmarks bar for folders you use often. Drag a folder onto it or press ⌘D.
 - A list sorted by name, date or size, or an icon view with thumbnails in four sizes. Both follow changes made in other apps.
-- A preview pane with a large picture of the selected item and its details.
+- A preview pane with a large picture of the selected item and its details. Drag its edge to resize it.
+- A status bar that counts the selection and adds up its size.
 - A filter for the current folder, and a search through all its subfolders.
 - Folder sizes in the Size column, if you turn them on.
 - Compress to ZIP or 7z, and extract ZIP, 7z and tar archives.
@@ -157,6 +158,8 @@ This is an early version. The portable C++ tests run on Linux and macOS. Both ap
 | Preview with Quick Look | Select items and press Space or ⌘Y. The arrow keys move through the items while the preview is open. Space closes it |
 | Show the folder as a list or as icons | ⌘1 / ⌘2, or the View menu. ⌘+ and ⌘- change the icon size |
 | Show or hide the preview pane | ⇧⌘P. It shows a large picture, the kind, size and dates of the selected item, and the total size of several |
+| Resize the preview pane | Drag its left edge. Double-click the edge to return to the usual width. A narrow window shrinks the pane first |
+| See the size of the selection | Select items. The status bar shows how many are selected and their total size. Folders count once folder sizes are on |
 | Item menu | Right-click a file or folder for Open, Open With, Quick Look, Cut, Copy, Paste, Rename, Move to Trash, Compress, Show in Finder, Copy Path and Properties. Folders add Open in New Tab and Add to Bookmarks. Archives add Extract |
 | Compress items | Select them, right-click and choose Compress to ZIP or Compress to 7z. The archive appears beside them. The File menu has the same commands |
 | Extract an archive | Right-click a ZIP, 7z or tar archive and choose Extract. It unpacks into a new folder beside the archive |
