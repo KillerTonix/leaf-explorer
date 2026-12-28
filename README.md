@@ -2,7 +2,7 @@
   <img src="docs/images/icon.png" width="112" alt="Leaf icon">
 </p>
 
-# Leaf 0.1 for macOS
+# Leaf explorer for macOS
 
 Leaf is a single-window folder browser with a horizontal tab strip and bookmarks bar. Start it independently or build it with an optional **Open in Leaf** command for Finder. Either way, Finder stays in charge of ordinary folder opens unless you choose otherwise.
 
