@@ -24,9 +24,23 @@ The interface follows the Chrome-style tabs and bookmarks bar that [Clover](http
 
 ## Install
 
-Leaf is built from source on your own Mac. There is no download to install.
+Leaf needs macOS 13 or newer. Download the app, or build it from source.
 
-**You need** macOS 13 or newer and Apple's command line tools. If `xcode-select -p` prints a path, the tools are present. Otherwise run `xcode-select --install` and finish that installation first. No other dependencies are required.
+### Download
+
+1. Get `Leaf-0.1.0.zip` from the [latest release](https://github.com/KillerTonix/leaf-explorer/releases/latest). It runs on Apple silicon and Intel Macs.
+2. Unzip it and drag Leaf.app into your Applications folder.
+3. Open Leaf. The first time, macOS stops it because the app is not notarized by Apple. Open **System Settings → Privacy & Security**, scroll to the message about Leaf and choose **Open Anyway**. Alternatively run
+
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/Leaf.app
+   ```
+
+The release is built from this source by `build.sh` and signed without an Apple developer identity. Only override the warning for a copy you downloaded from this page. The release notes list the file's SHA-256 checksum. Compare it with `shasum -a 256 Leaf-0.1.0.zip`.
+
+### Build from source
+
+**You need** Apple's command line tools. If `xcode-select -p` prints a path, the tools are present. Otherwise run `xcode-select --install` and finish that installation first. No other dependencies are required.
 
 1. Get the source and build it.
 
@@ -46,9 +60,9 @@ Leaf is built from source on your own Mac. There is no download to install.
 
 3. To keep it, run `open build` and drag Leaf.app into your Applications folder. Open it from there or from Spotlight.
 
-The build is signed for local use and is not notarized, so build it on the Mac that will run it.
+A build made this way opens without a warning on the Mac that built it.
 
-**Update.** Quit Leaf, then run `git pull && bash build.sh` in the project folder. Drag the new Leaf.app into Applications and choose Replace. Tabs, bookmarks and settings are kept.
+**Update.** Quit Leaf. Download the newer release, or run `git pull && bash build.sh` in the project folder. Drag the new Leaf.app into Applications and choose Replace. Tabs, bookmarks and settings are kept.
 
 **Remove.** Quit Leaf and move Leaf.app to the Trash. To also forget saved tabs, bookmarks and settings, run `defaults delete local.leaf.browser`.
 
@@ -117,7 +131,7 @@ The pictures show a demo folder.
 
 ## Status
 
-This is a source prototype for local testing. The portable C++ tests run on Linux and macOS. Both application modes compile, sign and render on macOS 27 with Apple silicon. Mouse and keyboard behavior has only been checked with scripted events so far. Hands-on interaction and the Finder service still need verification on a Mac.
+This is an early version. The portable C++ tests run on Linux and macOS. Both application modes compile, sign and render on macOS 27 with Apple silicon. Mouse and keyboard behavior has only been checked with scripted events so far. Hands-on interaction and the Finder service still need verification on a Mac.
 
 ## Controls
 
@@ -194,5 +208,9 @@ This is a source prototype for local testing. The portable C++ tests run on Linu
 - `Mac/Info.plist` declares the optional folder service. The build script strips this key by default.
 - `docs/images` holds the pictures used in this README.
 - `Tests/session.cpp` covers naming rules, Unicode, Windows and network-style paths, history branching, selection after closing, duplication, history and closed-tab limits, bookmark order, restoration and randomized actions. Run `bash build.sh --test` with a C++17 compiler on Linux or macOS.
+
+## License
+
+Leaf is released under the [MIT License](LICENSE).
 
 Apple references include [Providing a Service](https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/SysServices/Articles/providing.html) and [Services Properties](https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/SysServices/Articles/properties.html).
