@@ -1252,11 +1252,36 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
     item.submenu = [[NSMenu alloc] initWithTitle:title];
     return item.submenu;
 }
+// The standard About panel shows the icon, name, version and copyright from the bundle. This
+// adds what Leaf is, what it promises, and where its source and license are.
+- (void)showAbout:(id)sender {
+    NSMutableParagraphStyle *middle = [NSMutableParagraphStyle new];
+    middle.alignment = NSTextAlignmentCenter;
+    middle.paragraphSpacing = 7;
+    NSDictionary *plain = @{NSFontAttributeName:[NSFont systemFontOfSize:11], NSParagraphStyleAttributeName:middle,
+                            NSForegroundColorAttributeName:NSColor.labelColor};
+    NSMutableDictionary *quiet = [plain mutableCopy];
+    quiet[NSForegroundColorAttributeName] = NSColor.secondaryLabelColor;
+    NSString *site = @"https://github.com/KillerTonix/leaf-explorer";
+    NSMutableDictionary *link = [plain mutableCopy];
+    link[NSLinkAttributeName] = [NSURL URLWithString:site];
+    NSMutableAttributedString *credits = [NSMutableAttributedString new];
+    auto add = [credits](NSString *words, NSDictionary *look) {
+        [credits appendAttributedString:[[NSAttributedString alloc] initWithString:words attributes:look]];
+    };
+    // The panel gives this text a fixed height and scrolls the rest, so it is kept to seven lines.
+    add(@"A tabbed folder browser for macOS with bookmarks, previews, search and archives.\n", plain);
+    add(@"Leaf never overwrites a file. Removed items go to the Trash, and changes can be undone.\n", plain);
+    add(@"Source and new versions:\u2028", quiet);
+    add([site substringFromIndex:8], link);
+    add(@"\nMIT License. Comes without warranty.", quiet);
+    [NSApp orderFrontStandardAboutPanelWithOptions:@{NSAboutPanelOptionCredits:credits}];
+}
 - (void)makeMenus {
     NSEventModifierFlags shifted = NSEventModifierFlagCommand | NSEventModifierFlagShift;
     NSApp.mainMenu = [NSMenu new];
     NSMenu *app = [self menu:@"Leaf"];
-    command(app, @"About Leaf", NSApp, @selector(orderFrontStandardAboutPanel:), @"");
+    command(app, @"About Leaf", self, @selector(showAbout:), @"");
     command(app, @"Settings…", self, @selector(showSettings:), @",");
     command(app, @"Hide Leaf", NSApp, @selector(hide:), @"h");
     command(app, @"Quit Leaf", NSApp, @selector(terminate:), @"q");
@@ -3104,6 +3129,7 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
     paneFacts = [NSMutableArray array];
     CGFloat side = pane.side;
     NSString *name = nil;
+    NSDictionary *pictured = nil; // The one file whose own picture is wanted.
     NSImage *image = symbol(@"folder.fill", @"Folder", side * 0.55);
     NSColor *tint = accentColor();
     auto amount = [](long long bytes) {
@@ -3123,10 +3149,7 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
         if (!dir) {
             image = fileIcon(item);
             tint = nil;
-            if (![item[@"own"] boolValue])
-                paneAsking = picture(item, side, window.backingScaleFactor, ^(NSImage *made) {
-                    if (run == self->paneRun) self->pane.picture.image = made;
-                });
+            if (![item[@"own"] boolValue]) pictured = item;
         }
         // The rest takes a look at the file itself.
         BOOL drawn = [type conformsToType:UTTypeImage];
@@ -3174,6 +3197,11 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
     pane.picture.image = image;
     pane.picture.contentTintColor = tint;
     [pane show:name facts:paneFacts];
+    // Asked last. A picture made before arrives at once and must not be replaced by the icon.
+    if (pictured)
+        paneAsking = picture(pictured, side, window.backingScaleFactor, ^(NSImage *made) {
+            if (run == self->paneRun) self->pane.picture.image = made;
+        });
 }
 // A double-click in the list. The icon view reports its own.
 - (void)doubleClick:(id)sender {
