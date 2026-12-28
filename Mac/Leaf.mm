@@ -1,15 +1,21 @@
 // Leaf for macOS. AppKit owns all UI and file access. Session owns navigation.
 #import <Cocoa/Cocoa.h>
 #import <Quartz/Quartz.h>
+#import <QuickLookThumbnailing/QuickLookThumbnailing.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include "../Core/Session.hpp"
 #include "../Core/Names.hpp"
 #include <atomic>
 #include <copyfile.h>
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <memory>
 
 static const CGFloat kTabWidth = 184, kTabMinWidth = 128, kTabGap = 4, kTabHeight = 32;
+static const CGFloat kPaneWidth = 264;        // The preview pane.
+static const NSUInteger kSearchLimit = 5000;  // A search in subfolders shows this many results.
+typedef std::shared_ptr<std::atomic<bool>> StopFlag; // Set to end background work that is no longer wanted.
 
 static NSString *text(const leaf::Path &p) { return [NSString stringWithUTF8String:p.c_str()]; }
 static leaf::Path pathOf(NSString *s) { return s.UTF8String ?: ""; }
@@ -114,22 +120,32 @@ static void sendLater(SEL action, id target, id sender) {
 }
 @end
 
+// A row that stands for a whole tree: a folder or a package. A link to a folder is left out,
+// because its contents belong to another place.
+static BOOL holdsTree(NSDictionary *row) {
+    return ([row[@"dir"] boolValue] || [row[@"own"] boolValue]) && ![row[@"link"] boolValue];
+}
 // Order a listing. Folders stay first. Within each group the chosen column decides and the
-// name settles ties. Folders have no size, so under Size they keep their name order.
-static NSArray<NSDictionary *> *sortRows(NSArray<NSDictionary *> *rows, NSString *key, BOOL up) {
+// name settles ties. Under Size, folders keep their name order unless `sizes` knows what they
+// hold. It maps a folder's path to its bytes, and a folder not yet added up sorts as smallest.
+static NSArray<NSDictionary *> *sortRows(NSArray<NSDictionary *> *rows, NSString *key, BOOL up,
+                                         NSDictionary<NSString *, NSNumber *> *sizes) {
+    auto weight = [sizes](NSDictionary *row) -> NSNumber * {
+        if (!sizes || !holdsTree(row)) return row[@"bytes"];
+        return sizes[[row[@"URL"] path]] ?: @-1;
+    };
     return [rows sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
         BOOL folder = [a[@"dir"] boolValue];
         if (folder != [b[@"dir"] boolValue]) return folder ? NSOrderedAscending : NSOrderedDescending;
         NSComparisonResult byName = [a[@"Name"] localizedStandardCompare:b[@"Name"]];
         NSComparisonResult order = byName;
         if ([key isEqual:@"Modified"]) order = [a[@"when"] compare:b[@"when"]];
-        else if ([key isEqual:@"Size"]) order = folder ? NSOrderedSame : [a[@"bytes"] compare:b[@"bytes"]];
+        else if ([key isEqual:@"Size"]) order = folder && !sizes ? NSOrderedSame : [weight(a) compare:weight(b)];
         if (order == NSOrderedSame) return byName;
         return up ? order : (NSComparisonResult)-order;
     }];
 }
 
-// A column header. The sorted column shows an arrow. 1 points up for ascending.
 // One reversible change on disk. Undoing a change runs the opposite steps.
 typedef NS_ENUM(NSInteger, StepKind) { StepMove, StepTrash, StepRestore };
 @interface Step : NSObject
@@ -156,7 +172,8 @@ typedef NS_ENUM(NSInteger, StepKind) { StepMove, StepTrash, StepRestore };
 // Work on files that runs off the main thread. The status bar reads these counters.
 @interface Job : NSObject {
 @public
-    std::atomic<long long> total, done; // Bytes when `bytes` is set and `sized` is true.
+    std::atomic<long long> total, done; // Bytes when `bytes` is set and `sized` is true. Otherwise
+                                        // the entries an archive job has handled and, if known, has to.
     std::atomic<int> index, count;      // The item in hand and how many there are.
     std::atomic<bool> stop, sized;
 }
@@ -167,8 +184,8 @@ typedef NS_ENUM(NSInteger, StepKind) { StepMove, StepTrash, StepRestore };
 @implementation Job
 @end
 
-// The bytes a copy of this item has to write, for the progress bar.
-static long long bytesIn(NSURL *url, Job *job) {
+// The bytes in the files of this item: what a copy has to write and what a folder holds.
+static long long bytesIn(NSURL *url, const std::atomic<bool> &stop) {
     NSArray *keys = @[NSURLIsRegularFileKey, NSURLFileSizeKey];
     NSDictionary *own = [url resourceValuesForKeys:@[NSURLIsRegularFileKey, NSURLFileSizeKey, NSURLIsDirectoryKey,
                                                      NSURLIsSymbolicLinkKey] error:nullptr];
@@ -177,7 +194,7 @@ static long long bytesIn(NSURL *url, Job *job) {
     long long sum = 0;
     for (NSURL *each in [NSFileManager.defaultManager enumeratorAtURL:url includingPropertiesForKeys:keys
                                                               options:(NSDirectoryEnumerationOptions)0 errorHandler:nil]) {
-        if (job->stop) break;
+        if (stop) break;
         @autoreleasepool {
             NSDictionary *props = [each resourceValuesForKeys:keys error:nullptr];
             if (numeric(props[NSURLIsRegularFileKey]).boolValue) sum += numeric(props[NSURLFileSizeKey]).longLongValue;
@@ -260,42 +277,241 @@ static NSArray<Step *> *perform(NSArray<Step *> *steps, Job *job, NSMutableArray
     return reverse;
 }
 
+// What a row needs to know about an item.
+static NSArray<NSURLResourceKey> *rowKeys() {
+    return @[NSURLIsDirectoryKey, NSURLIsPackageKey, NSURLFileSizeKey,
+             NSURLContentModificationDateKey, NSURLIsSymbolicLinkKey, NSURLContentTypeKey];
+}
+// One row of a listing. A search result passes the folder that was searched and also says
+// where below it the item lies. Runs off the main thread.
+static NSDictionary *rowFor(NSURL *url, NSString *searched) {
+    NSDictionary *props = [url resourceValuesForKeys:rowKeys() error:nullptr];
+    BOOL link = numeric(props[NSURLIsSymbolicLinkKey]).boolValue;
+    BOOL directory = numeric(props[NSURLIsDirectoryKey]).boolValue && !numeric(props[NSURLIsPackageKey]).boolValue;
+    if (link) {
+        BOOL isDir = NO;
+        [NSFileManager.defaultManager fileExistsAtPath:url.path isDirectory:&isDir];
+        directory = isDir && ![NSWorkspace.sharedWorkspace isFilePackageAtPath:url.path];
+    }
+    NSDate *date = props[NSURLContentModificationDateKey];
+    if (![date isKindOfClass:NSDate.class]) date = nil;
+    NSNumber *bytes = numeric(props[NSURLFileSizeKey]);
+    UTType *type = props[NSURLContentTypeKey];
+    if (![type isKindOfClass:UTType.class]) type = nil;
+    NSDictionary *row = @{@"URL":url, @"Name":url.lastPathComponent, @"dir":@(directory), @"link":@(link),
+        @"type":type.identifier ?: @"", @"own":@(numeric(props[NSURLIsPackageKey]).boolValue),
+        @"when":date ?: NSDate.distantPast, @"bytes":bytes ?: @0,
+        @"Modified":date ? [NSDateFormatter localizedStringFromDate:date
+                     dateStyle:NSDateFormatterMediumStyle timeStyle:NSDateFormatterShortStyle] : @"—",
+        @"Size":directory || !bytes ? @"—" : [NSByteCountFormatter stringFromByteCount:bytes.longLongValue
+                                                                       countStyle:NSByteCountFormatterCountStyleFile]};
+    if (!searched) return row;
+    // The path of the item's folder, starting at the folder that was searched.
+    NSString *where = url.path.stringByDeletingLastPathComponent, *above = searched.stringByDeletingLastPathComponent;
+    if ([where hasPrefix:above] && where.length > above.length) {
+        where = [where substringFromIndex:above.length];
+        if ([where hasPrefix:@"/"]) where = [where substringFromIndex:1];
+    }
+    NSMutableDictionary *result = [row mutableCopy];
+    result[@"Where"] = where;
+    return result;
+}
 // Reads one folder into unsorted rows. Runs off the main thread.
 static NSArray<NSDictionary *> *listFolder(NSString *p, BOOL hidden, NSError **error) {
     NSDirectoryEnumerationOptions opts = hidden ? (NSDirectoryEnumerationOptions)0 :
                                                   NSDirectoryEnumerationSkipsHiddenFiles;
-    NSArray *keys = @[NSURLIsDirectoryKey, NSURLIsPackageKey, NSURLFileSizeKey,
-                      NSURLContentModificationDateKey, NSURLIsSymbolicLinkKey, NSURLContentTypeKey];
     NSURL *folder = [NSURL fileURLWithPath:p isDirectory:YES];
     NSArray *items = [NSFileManager.defaultManager contentsOfDirectoryAtURL:folder
-              includingPropertiesForKeys:keys options:opts error:error];
+              includingPropertiesForKeys:rowKeys() options:opts error:error];
     NSMutableArray *rows = [NSMutableArray arrayWithCapacity:items.count];
     for (NSURL *url in items) {
-        @autoreleasepool {
-            NSDictionary *props = [url resourceValuesForKeys:keys error:nullptr];
-            BOOL directory = numeric(props[NSURLIsDirectoryKey]).boolValue && !numeric(props[NSURLIsPackageKey]).boolValue;
-            if (numeric(props[NSURLIsSymbolicLinkKey]).boolValue) {
-                BOOL isDir = NO;
-                [NSFileManager.defaultManager fileExistsAtPath:url.path isDirectory:&isDir];
-                directory = isDir && ![NSWorkspace.sharedWorkspace isFilePackageAtPath:url.path];
-            }
-            NSDate *date = props[NSURLContentModificationDateKey];
-            if (![date isKindOfClass:NSDate.class]) date = nil;
-            NSNumber *bytes = numeric(props[NSURLFileSizeKey]);
-            UTType *type = props[NSURLContentTypeKey];
-            if (![type isKindOfClass:UTType.class]) type = nil;
-            [rows addObject:@{@"URL":url, @"Name":url.lastPathComponent, @"dir":@(directory),
-                @"type":type.identifier ?: @"", @"own":@(numeric(props[NSURLIsPackageKey]).boolValue),
-                @"when":date ?: NSDate.distantPast, @"bytes":bytes ?: @0,
-                @"Modified":date ? [NSDateFormatter localizedStringFromDate:date
-                             dateStyle:NSDateFormatterMediumStyle timeStyle:NSDateFormatterShortStyle] : @"—",
-                @"Size":directory || !bytes ? @"—" : [NSByteCountFormatter stringFromByteCount:bytes.longLongValue
-                                                                               countStyle:NSByteCountFormatterCountStyleFile]}];
-        }
+        @autoreleasepool { [rows addObject:rowFor(url, nil)]; }
     }
     return rows;
 }
+// Walks the whole tree below a folder for names that contain the text. Matches are handed over
+// in batches while the walk goes on, and the last call says the walk is done. Hidden items
+// follow the setting and the insides of packages are skipped. Runs off the main thread.
+static void findBelow(NSString *folder, NSString *wanted, BOOL hidden, const std::atomic<bool> &stop,
+                      void (^hand)(NSArray<NSDictionary *> *batch, BOOL done, BOOL capped)) {
+    NSDirectoryEnumerationOptions opts = NSDirectoryEnumerationSkipsPackageDescendants |
+        (hidden ? (NSDirectoryEnumerationOptions)0 : NSDirectoryEnumerationSkipsHiddenFiles);
+    NSDirectoryEnumerator<NSURL *> *walk = [[NSFileManager new]
+        enumeratorAtURL:[NSURL fileURLWithPath:folder isDirectory:YES] includingPropertiesForKeys:nil
+        options:opts errorHandler:^BOOL(NSURL *, NSError *) { return YES; }];
+    NSMutableArray<NSDictionary *> *batch = [NSMutableArray array];
+    NSUInteger total = 0;
+    CFAbsoluteTime sent = CFAbsoluteTimeGetCurrent();
+    for (;;) {
+        if (stop) return;
+        @autoreleasepool {
+            NSURL *url = walk.nextObject;
+            if (!url) break;
+            if ([url.lastPathComponent localizedCaseInsensitiveContainsString:wanted]) {
+                [batch addObject:rowFor(url, folder)];
+                total++;
+            }
+        }
+        if (total >= kSearchLimit) { hand(batch, YES, YES); return; }
+        if (batch.count && CFAbsoluteTimeGetCurrent() - sent > 0.25) {
+            hand([batch copy], NO, NO);
+            [batch removeAllObjects];
+            sent = CFAbsoluteTimeGetCurrent();
+        }
+    }
+    hand(batch, YES, NO);
+}
 
+// Archives. The system's own bsdtar reads and writes them, so Leaf carries no archive code.
+// The name of the folder an archive unpacks into, or nil for a file Leaf does not unpack.
+static NSString *archiveStem(NSString *name) {
+    NSString *lower = name.lowercaseString;
+    for (NSString *ending in @[@".tar.gz", @".tar.bz2", @".tar.xz", @".zip", @".7z", @".tar", @".tgz",
+                               @".tbz2", @".tbz", @".txz"])
+        if ([lower hasSuffix:ending] && lower.length > ending.length)
+            return [name substringToIndex:name.length - ending.length];
+    return nil;
+}
+// Runs the archive tool and counts the entries it reports in the job. Returns nil when the
+// tool succeeded and the reason when it did not. Stopping the job ends the tool.
+static NSString *runTar(NSArray<NSString *> *arguments, NSFileHandle *output, Job *job) {
+    NSTask *tool = [NSTask new];
+    tool.executableURL = [NSURL fileURLWithPath:@"/usr/bin/bsdtar"];
+    tool.arguments = arguments;
+    // Names inside an archive are UTF-8. Without a UTF-8 locale the tool garbles other alphabets.
+    NSMutableDictionary *around = [NSProcessInfo.processInfo.environment mutableCopy];
+    around[@"LC_ALL"] = @"en_US.UTF-8";
+    tool.environment = around;
+    tool.standardInput = NSFileHandle.fileHandleWithNullDevice;
+    tool.standardOutput = output ?: NSFileHandle.fileHandleWithNullDevice;
+    NSPipe *pipe = [NSPipe pipe];
+    tool.standardError = pipe;
+    NSError *error = nil;
+    if (![tool launchAndReturnError:&error]) return error.localizedDescription;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        while (tool.isRunning) {
+            if (job->stop) { [tool terminate]; break; }
+            usleep(50000);
+        }
+    });
+    // With -v the tool writes one line per entry, "a name" or "x name", and its complaints.
+    // A complaint may end in an error number that says nothing.
+    auto plain = [](NSString *line) {
+        NSRange tail = [line rangeOfString:@": (Undefined|Unknown) error: -?[0-9]+$" options:NSRegularExpressionSearch];
+        return [(tail.location == NSNotFound ? line : [line substringToIndex:tail.location]) stringByAppendingString:@"."];
+    };
+    NSMutableData *held = [NSMutableData data];
+    NSMutableArray<NSString *> *said = [NSMutableArray array], *doubts = [NSMutableArray array];
+    NSData *prompt = [@"Enter passphrase:" dataUsingEncoding:NSUTF8StringEncoding];
+    BOOL locked = NO;
+    for (;;) {
+        @autoreleasepool {
+            NSData *chunk = pipe.fileHandleForReading.availableData;
+            if (!chunk.length) break;
+            [held appendData:chunk];
+            const char *bytes = (const char *)held.bytes;
+            NSUInteger start = 0;
+            for (NSUInteger i = 0; i < held.length; i++) {
+                if (bytes[i] != '\n') continue;
+                NSString *line = [[NSString alloc] initWithBytes:bytes + start length:i - start encoding:NSUTF8StringEncoding];
+                start = i + 1;
+                if ([line hasPrefix:@"a "] || [line hasPrefix:@"x "]) {
+                    job->done++;
+                    // An entry the tool refused carries the reason after its name.
+                    if ([line containsString:@": "]) {
+                        [doubts addObject:plain([line substringFromIndex:2])];
+                        if (doubts.count > 2) [doubts removeObjectAtIndex:0];
+                    }
+                } else if ([line hasPrefix:@"bsdtar: "] && ![line containsString:@"Error exit delayed"] &&
+                           ![line containsString:@"Removing leading"]) {
+                    [said addObject:plain([line substringFromIndex:8])];
+                    if (said.count > 2) [said removeObjectAtIndex:0];
+                }
+            }
+            [held replaceBytesInRange:NSMakeRange(0, start) withBytes:NULL length:0];
+            // A protected archive makes the tool ask for a password, which nobody can answer here.
+            if (!locked && [held rangeOfData:prompt options:0 range:NSMakeRange(0, held.length)].location != NSNotFound) {
+                locked = YES;
+                [tool terminate];
+            }
+            if (held.length > 65536) held.length = 0;
+        }
+    }
+    [tool waitUntilExit];
+    if (job->stop) return @"Stopped.";
+    if (locked) return @"It is protected by a password, which Leaf cannot enter.";
+    if (tool.terminationReason == NSTaskTerminationReasonExit && !tool.terminationStatus) return nil;
+    [said addObjectsFromArray:doubts];
+    return said.count ? [said componentsJoinedByString:@" "] : @"The archive tool failed.";
+}
+// How many entries an archive of this item will have: the item and everything below it.
+static long long entriesIn(NSURL *url, const std::atomic<bool> &stop) {
+    long long count = 1;
+    NSNumber *folder = nil, *link = nil;
+    [url getResourceValue:&folder forKey:NSURLIsDirectoryKey error:nullptr];
+    [url getResourceValue:&link forKey:NSURLIsSymbolicLinkKey error:nullptr];
+    if (!folder.boolValue || link.boolValue) return count;
+    NSDirectoryEnumerator *walk = [[NSFileManager new] enumeratorAtURL:url includingPropertiesForKeys:nil
+        options:(NSDirectoryEnumerationOptions)0 errorHandler:^BOOL(NSURL *, NSError *) { return YES; }];
+    for (;;) {
+        @autoreleasepool {
+            if (stop || !walk.nextObject) break;
+            count++;
+        }
+    }
+    return count;
+}
+// A downloaded archive is quarantined by macOS. What comes out of it must be too, or an app
+// inside would open without the usual check.
+static void passQuarantine(NSURL *archive, NSURL *folder) {
+    static const char *mark = "com.apple.quarantine";
+    char value[1024];
+    ssize_t length = getxattr(archive.fileSystemRepresentation, mark, value, sizeof value, 0, XATTR_NOFOLLOW);
+    if (length <= 0) return;
+    setxattr(folder.fileSystemRepresentation, mark, value, length, 0, XATTR_NOFOLLOW);
+    NSDirectoryEnumerator<NSURL *> *walk = [[NSFileManager new] enumeratorAtURL:folder includingPropertiesForKeys:nil
+        options:(NSDirectoryEnumerationOptions)0 errorHandler:^BOOL(NSURL *, NSError *) { return YES; }];
+    for (;;) {
+        @autoreleasepool {
+            NSURL *each = walk.nextObject;
+            if (!each) break;
+            setxattr(each.fileSystemRepresentation, mark, value, length, 0, XATTR_NOFOLLOW);
+        }
+    }
+}
+
+// A picture of the file itself, from Quick Look. One made before is handed over at once.
+// Otherwise it arrives later on the main thread, and only if the file has a picture. The
+// request that is returned can be cancelled.
+static QLThumbnailGenerationRequest *picture(NSDictionary *item, CGFloat side, CGFloat scale, void (^then)(NSImage *)) {
+    static NSCache<NSString *, NSImage *> *made;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        made = [NSCache new];
+        made.totalCostLimit = 128 << 20;
+    });
+    NSURL *url = item[@"URL"];
+    NSUInteger pixels = (NSUInteger)(side * scale);
+    // A file that changes gets a new picture.
+    NSString *key = [NSString stringWithFormat:@"%@|%@|%@|%lu", url.path, item[@"when"], item[@"bytes"], (unsigned long)pixels];
+    NSImage *ready = [made objectForKey:key];
+    if (ready) { then(ready); return nil; }
+    QLThumbnailGenerationRequest *request = [[QLThumbnailGenerationRequest alloc] initWithFileAtURL:url
+        size:CGSizeMake(side, side) scale:scale representationTypes:QLThumbnailGenerationRequestRepresentationTypeThumbnail];
+    request.iconMode = YES;
+    [QLThumbnailGenerator.sharedGenerator generateBestRepresentationForRequest:request
+        completionHandler:^(QLThumbnailRepresentation *found, NSError *) {
+            NSImage *image = found.NSImage;
+            if (!image) return;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [made setObject:image forKey:key cost:pixels * pixels * 4];
+                then(image);
+            });
+        }];
+    return request;
+}
+
+// A column header. The sorted column shows an arrow. 1 points up for ascending.
 @interface HeaderCell : NSTableHeaderCell
 @property NSInteger arrow;
 @end
@@ -331,7 +547,7 @@ static NSArray<NSDictionary *> *listFolder(NSString *p, BOOL hidden, NSError **e
 }
 @end
 
-// The controller decides what a drop of files into a folder does.
+// The controller decides what a drop of files into a folder does. No folder means the one on screen.
 @protocol DropHost
 - (NSDragOperation)dropKind:(id<NSDraggingInfo>)info into:(NSString *)folder;
 - (BOOL)acceptDrop:(id<NSDraggingInfo>)info into:(NSString *)folder;
@@ -598,63 +814,348 @@ static NSArray<NSDictionary *> *listFolder(NSString *p, BOOL hidden, NSError **e
 }
 @end
 
-// The list forwards Undo and Redo here while it has focus.
+// The list and the icon view forward Undo and Redo here while they have focus.
 @protocol ChangeHistory
 - (NSString *)changeTitle:(BOOL)redo; // Nil when there is nothing to undo or redo.
 - (void)undoChange:(id)sender;
 - (void)redoChange:(id)sender;
 @end
 
+// Keys the list and the icon view share. Returns NO for a key the view handles itself.
+// `typed` is when the last letter of a typed name arrived.
+static BOOL fileKey(NSEvent *event, NSView *view, id target, BOOL chosen, NSTimeInterval *typed) {
+    NSEventModifierFlags held = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask &
+        (NSEventModifierFlagCommand | NSEventModifierFlagOption | NSEventModifierFlagControl);
+    SEL action = NULL;
+    if ((event.keyCode == 36 || event.keyCode == 76) && chosen) action = @selector(openSelection:);
+    // Backspace alone goes back, as in a browser. With Command it is Move to Trash.
+    else if (event.keyCode == 51 && !held) action = @selector(back:);
+    // Space opens Quick Look, unless it is part of a name being typed.
+    else if (event.keyCode == 49 && !held && event.timestamp - *typed > 1) action = @selector(quickLook:);
+    // Escape leaves a search and clears the filter.
+    else if (event.keyCode == 53 && !held) action = @selector(clearFilter:);
+    if (action) return [NSApp sendAction:action to:target from:view];
+    unichar key = event.characters.length ? [event.characters characterAtIndex:0] : 0;
+    if (!held && key >= ' ' && key != 0x7f && (key < 0xF700 || key > 0xF8FF)) *typed = event.timestamp;
+    return NO;
+}
+// Whether an Edit menu command is available: 1 or 0, or -1 for a command that is not Leaf's.
+// Undo and Redo also take the name of the change as their title.
+static int fileCommandState(id<NSValidatedUserInterfaceItem> item, id target, BOOL chosen) {
+    SEL action = item.action;
+    if (action == @selector(undo:) || action == @selector(redo:)) {
+        BOOL redo = action == @selector(redo:);
+        NSString *title = [(id<ChangeHistory>)target changeTitle:redo];
+        if ([(id)item isKindOfClass:NSMenuItem.class]) [(NSMenuItem *)item setTitle:title ?: (redo ? @"Redo" : @"Undo")];
+        return title != nil;
+    }
+    if (action == @selector(cut:) || action == @selector(copy:) || action == @selector(delete:)) return chosen;
+    if (action == @selector(paste:)) return holdsFiles(clipboard());
+    return -1;
+}
+// Edit menu commands reach the list or the icon view when it has focus. Text fields keep their own.
+#define FILE_COMMANDS \
+- (void)cut:(id)sender { [NSApp sendAction:@selector(cutItems:) to:self.target from:sender]; } \
+- (void)copy:(id)sender { [NSApp sendAction:@selector(copyItems:) to:self.target from:sender]; } \
+- (void)paste:(id)sender { [NSApp sendAction:@selector(pasteItems:) to:self.target from:sender]; } \
+- (void)delete:(id)sender { [NSApp sendAction:@selector(trashItems:) to:self.target from:sender]; } \
+- (void)undo:(id)sender { [(id<ChangeHistory>)self.target undoChange:sender]; } \
+- (void)redo:(id)sender { [(id<ChangeHistory>)self.target redoChange:sender]; }
+
 @interface FileTable : NSTableView
 @property (copy) void (^middleClick)(NSInteger);
 @end
 @implementation FileTable {
-    NSTimeInterval typed; // When the last letter of a typed name arrived.
+    NSTimeInterval typed;
 }
+FILE_COMMANDS
 - (void)otherMouseDown:(NSEvent *)event {
     NSInteger row = [self rowAtPoint:[self convertPoint:event.locationInWindow fromView:nil]];
     if (event.buttonNumber == 2 && row >= 0 && self.middleClick) self.middleClick(row);
     else [super otherMouseDown:event];
 }
-// Edit menu commands reach the list when it has focus. Text fields keep their own.
-- (void)cut:(id)sender { [NSApp sendAction:@selector(cutItems:) to:self.target from:sender]; }
-- (void)copy:(id)sender { [NSApp sendAction:@selector(copyItems:) to:self.target from:sender]; }
-- (void)paste:(id)sender { [NSApp sendAction:@selector(pasteItems:) to:self.target from:sender]; }
-- (void)delete:(id)sender { [NSApp sendAction:@selector(trashItems:) to:self.target from:sender]; }
-- (void)undo:(id)sender { [(id<ChangeHistory>)self.target undoChange:sender]; }
-- (void)redo:(id)sender { [(id<ChangeHistory>)self.target redoChange:sender]; }
 - (BOOL)validateUserInterfaceItem:(id<NSValidatedUserInterfaceItem>)item {
-    SEL action = item.action;
-    if (action == @selector(undo:) || action == @selector(redo:)) {
-        BOOL redo = action == @selector(redo:);
-        NSString *title = [(id<ChangeHistory>)self.target changeTitle:redo];
-        if ([(id)item isKindOfClass:NSMenuItem.class]) [(NSMenuItem *)item setTitle:title ?: (redo ? @"Redo" : @"Undo")];
-        return title != nil;
-    }
-    if (action == @selector(cut:) || action == @selector(copy:) || action == @selector(delete:))
-        return self.selectedRow >= 0;
-    if (action == @selector(paste:)) return holdsFiles(clipboard());
-    return [super validateUserInterfaceItem:item];
+    int state = fileCommandState(item, self.target, self.selectedRow >= 0);
+    return state < 0 ? [super validateUserInterfaceItem:item] : state;
 }
 - (void)keyDown:(NSEvent *)event {
-    NSEventModifierFlags held = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask &
-        (NSEventModifierFlagCommand | NSEventModifierFlagOption | NSEventModifierFlagControl);
-    if ((event.keyCode == 36 || event.keyCode == 76) && self.selectedRow >= 0)
-        [NSApp sendAction:@selector(openSelection:) to:self.target from:self];
-    // Backspace alone goes back, as in a browser. With Command it is Move to Trash.
-    else if (event.keyCode == 51 && !held) [NSApp sendAction:@selector(back:) to:self.target from:self];
-    // Space opens Quick Look, unless it is part of a name being typed.
-    else if (event.keyCode == 49 && !held && event.timestamp - typed > 1)
-        [NSApp sendAction:@selector(quickLook:) to:self.target from:self];
-    else {
-        unichar key = event.characters.length ? [event.characters characterAtIndex:0] : 0;
-        if (!held && key >= ' ' && key != 0x7f && (key < 0xF700 || key > 0xF8FF)) typed = event.timestamp;
-        [super keyDown:event];
+    if (!fileKey(event, self, self.target, self.selectedRow >= 0, &typed)) [super keyDown:event];
+}
+@end
+
+// One file in the icon view: a picture above a name of up to two lines.
+@interface IconCell : NSView
+@property (readonly) NSImageView *picture;
+@property (readonly) NSTextField *label;
+@property (nonatomic) CGFloat side;         // The edge of the picture.
+@property (nonatomic) BOOL chosen, aimed;   // Selected. A drop is aimed at this folder.
+- (void)restyle;
+@end
+@implementation IconCell {
+    NSRect pill;  // The highlight behind the name.
+    BOOL lively;  // The selection is drawn in full color.
+}
+- (instancetype)initWithFrame:(NSRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    _picture = [[NSImageView alloc] initWithFrame:NSZeroRect];
+    _picture.imageScaling = NSImageScaleProportionallyUpOrDown;
+    [_picture unregisterDraggedTypes]; // A drop on the picture belongs to the icon view.
+    [self addSubview:_picture];
+    _label = [NSTextField labelWithString:@""];
+    _label.font = [NSFont systemFontOfSize:12];
+    _label.alignment = NSTextAlignmentCenter;
+    _label.lineBreakMode = NSLineBreakByWordWrapping;
+    _label.maximumNumberOfLines = 2;
+    _label.cell.truncatesLastVisibleLine = YES;
+    [self addSubview:_label];
+    return self;
+}
+- (BOOL)isFlipped { return YES; }
+- (void)layout {
+    [super layout];
+    CGFloat width = NSWidth(self.bounds), room = width - 12;
+    _picture.frame = NSMakeRect(round((width - _side) / 2), 6, _side, _side);
+    NSSize need = [_label.cell cellSizeForBounds:NSMakeRect(0, 0, room, 32)];
+    CGFloat wide = MIN(ceil(need.width), room), tall = MIN(ceil(need.height), 32);
+    _label.frame = NSMakeRect(round((width - wide) / 2), _side + 14, wide, tall);
+    pill = NSInsetRect(_label.frame, -4, -1);
+    self.needsDisplay = YES;
+}
+// A selection is drawn in full color only while the icon view has the keyboard.
+- (void)restyle {
+    NSView *grid = self.superview;
+    while (grid && ![grid isKindOfClass:NSCollectionView.class]) grid = grid.superview;
+    lively = _chosen && self.window.isKeyWindow && self.window.firstResponder == grid;
+    _label.textColor = lively ? NSColor.alternateSelectedControlTextColor : NSColor.labelColor;
+    self.needsDisplay = YES;
+}
+- (void)drawRect:(NSRect)dirty {
+    if (_aimed) {
+        NSBezierPath *ring = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 1.5, 1.5) xRadius:7 yRadius:7];
+        ring.lineWidth = 2;
+        [accentColor() setStroke];
+        [ring stroke];
     }
+    if (!_chosen) return;
+    [[NSColor.labelColor colorWithAlphaComponent:0.10] setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(_picture.frame, -4, -4) xRadius:7 yRadius:7] fill];
+    [(lively ? accentColor() : NSColor.unemphasizedSelectedContentBackgroundColor) setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:pill xRadius:4 yRadius:4] fill];
+}
+- (void)setChosen:(BOOL)chosen {
+    _chosen = chosen;
+    [self restyle];
+}
+- (void)setAimed:(BOOL)aimed {
+    _aimed = aimed;
+    self.needsDisplay = YES;
+}
+@end
+
+@interface IconItem : NSCollectionViewItem
+@property QLThumbnailGenerationRequest *asking; // A picture that is still on its way.
+- (void)stopAsking;
+@end
+@implementation IconItem
+- (void)loadView { self.view = [[IconCell alloc] initWithFrame:NSMakeRect(0, 0, 104, 118)]; }
+- (void)setSelected:(BOOL)selected {
+    [super setSelected:selected];
+    [(IconCell *)self.view setChosen:selected];
+}
+- (void)stopAsking {
+    if (self.asking) [QLThumbnailGenerator.sharedGenerator cancelRequest:self.asking];
+    self.asking = nil;
+}
+- (void)prepareForReuse {
+    [super prepareForReuse];
+    [self stopAsking];
+    [(IconCell *)self.view setAimed:NO];
+}
+@end
+
+// The icon view. It shares the list's keys, Edit commands, right-click menu and drops.
+@interface FileGrid : NSCollectionView
+@property (weak) id target;                                 // The controller, as for the list.
+@property (copy) void (^middleClick)(NSInteger);
+@property (copy) void (^doubleClick)(NSInteger, NSEvent *); // The item, or -1 on empty space.
+@property (copy) NSString *(^folderAt)(NSInteger);          // The folder an item stands for, or nil.
+@property (copy) void (^typeSelect)(NSString *);            // The letters of a name being typed.
+@property (readonly) NSInteger clickedIndex;                // The item under the last right-click, or -1.
+- (void)restyle;
+@end
+@implementation FileGrid {
+    NSTimeInterval typed;
+    NSMutableString *letters;
+    NSInteger aim; // The folder item a drop is aimed at, or -1.
+}
+FILE_COMMANDS
+- (instancetype)initWithFrame:(NSRect)frame {
+    if ((self = [super initWithFrame:frame])) aim = _clickedIndex = -1;
+    return self;
+}
+- (NSInteger)indexAt:(NSPoint)inWindow {
+    NSIndexPath *path = [self indexPathForItemAtPoint:[self convertPoint:inWindow fromView:nil]];
+    return path ? path.item : -1;
+}
+- (void)mouseDown:(NSEvent *)event {
+    NSInteger index = [self indexAt:event.locationInWindow];
+    [super mouseDown:event];
+    if (event.clickCount == 2 && self.doubleClick) self.doubleClick(index, event);
+}
+- (void)otherMouseDown:(NSEvent *)event {
+    NSInteger index = [self indexAt:event.locationInWindow];
+    if (event.buttonNumber == 2 && index >= 0 && self.middleClick) self.middleClick(index);
+    else [super otherMouseDown:event];
+}
+// A right-click on an item outside the selection selects it, as a click would.
+- (NSMenu *)menuForEvent:(NSEvent *)event {
+    _clickedIndex = [self indexAt:event.locationInWindow];
+    NSIndexPath *path = _clickedIndex < 0 ? nil : [NSIndexPath indexPathForItem:_clickedIndex inSection:0];
+    if (path && ![self.selectionIndexPaths containsObject:path]) {
+        NSSet<NSIndexPath *> *one = [NSSet setWithObject:path];
+        self.selectionIndexPaths = one;
+        [self.delegate collectionView:self didSelectItemsAtIndexPaths:one];
+    }
+    return self.menu;
+}
+- (BOOL)validateUserInterfaceItem:(id<NSValidatedUserInterfaceItem>)item {
+    int state = fileCommandState(item, self.target, self.selectionIndexPaths.count > 0);
+    return state < 0 ? YES : state;
+}
+- (void)keyDown:(NSEvent *)event {
+    NSTimeInterval before = typed;
+    if (fileKey(event, self, self.target, self.selectionIndexPaths.count > 0, &typed)) return;
+    // Left and Right step through the items in order and carry on into the next row.
+    NSEventModifierFlags held = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask &
+        (NSEventModifierFlagShift | NSEventModifierFlagCommand | NSEventModifierFlagOption | NSEventModifierFlagControl);
+    if ((event.keyCode == 123 || event.keyCode == 124) && !held && self.selectionIndexPaths.count == 1) {
+        NSInteger next = self.selectionIndexPaths.anyObject.item + (event.keyCode == 124 ? 1 : -1);
+        if (next < 0 || next >= [self numberOfItemsInSection:0]) return;
+        NSSet<NSIndexPath *> *one = [NSSet setWithObject:[NSIndexPath indexPathForItem:next inSection:0]];
+        self.selectionIndexPaths = one;
+        [self scrollToItemsAtIndexPaths:one scrollPosition:NSCollectionViewScrollPositionNearestHorizontalEdge];
+        [self.delegate collectionView:self didSelectItemsAtIndexPaths:one];
+        return;
+    }
+    if (typed != event.timestamp || !self.typeSelect) {
+        [super keyDown:event];
+        return;
+    }
+    // Typing selects the first item whose name starts with the typed letters.
+    if (!letters || event.timestamp - before > 1) letters = [NSMutableString string];
+    [letters appendString:event.characters];
+    self.typeSelect(letters);
+}
+- (void)restyle {
+    for (NSCollectionViewItem *item in self.visibleItems) [(IconCell *)item.view restyle];
+}
+// The window names its first responder only after these return.
+- (BOOL)becomeFirstResponder {
+    dispatch_async(dispatch_get_main_queue(), ^{ [self restyle]; });
+    return [super becomeFirstResponder];
+}
+- (BOOL)resignFirstResponder {
+    dispatch_async(dispatch_get_main_queue(), ^{ [self restyle]; });
+    return [super resignFirstResponder];
+}
+// Drops go to the folder item under the pointer, or else to the folder on screen.
+- (void)aimAt:(NSInteger)index {
+    if (index == aim) return;
+    for (NSInteger each : {aim, index})
+        if (each >= 0)
+            [(IconCell *)[self itemAtIndexPath:[NSIndexPath indexPathForItem:each inSection:0]].view setAimed:each == index];
+    aim = index;
+}
+- (NSString *)folderUnder:(id<NSDraggingInfo>)info aim:(BOOL)show {
+    NSInteger index = [self indexAt:info.draggingLocation];
+    NSString *folder = index >= 0 && self.folderAt ? self.folderAt(index) : nil;
+    [self aimAt:show && folder ? index : -1];
+    return folder;
+}
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)info {
+    return [(id<DropHost>)self.target dropKind:info into:[self folderUnder:info aim:YES]];
+}
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)info { return [self draggingEntered:info]; }
+- (void)draggingExited:(id<NSDraggingInfo>)info { [self aimAt:-1]; }
+- (void)draggingEnded:(id<NSDraggingInfo>)info { [self aimAt:-1]; }
+- (BOOL)prepareForDragOperation:(id<NSDraggingInfo>)info { return YES; }
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)info {
+    return [(id<DropHost>)self.target acceptDrop:info into:[self folderUnder:info aim:NO]];
+}
+- (void)concludeDragOperation:(id<NSDraggingInfo>)info {}
+@end
+
+// The preview pane: a large picture of the selection, its name and what is known about it.
+@interface PaneView : NSView
+@property (readonly) NSImageView *picture;
+@property (readonly) CGFloat side; // The edge of the picture, for the size the pane is now.
+- (void)show:(NSString *)name facts:(NSArray<NSArray<NSString *> *> *)facts;
+@end
+@implementation PaneView {
+    NSTextField *name, *facts;
+}
+- (instancetype)initWithFrame:(NSRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    _picture = [[NSImageView alloc] initWithFrame:NSZeroRect];
+    _picture.imageScaling = NSImageScaleProportionallyUpOrDown;
+    [_picture unregisterDraggedTypes];
+    [self addSubview:_picture];
+    name = [NSTextField wrappingLabelWithString:@""];
+    name.font = [NSFont systemFontOfSize:14 weight:NSFontWeightSemibold];
+    name.alignment = NSTextAlignmentCenter;
+    name.maximumNumberOfLines = 3;
+    name.cell.truncatesLastVisibleLine = YES;
+    [self addSubview:name];
+    facts = [NSTextField wrappingLabelWithString:@""];
+    [self addSubview:facts];
+    return self;
+}
+- (BOOL)isFlipped { return YES; }
+- (void)drawRect:(NSRect)dirty {
+    [headerColor() setFill];
+    NSRectFill(self.bounds);
+}
+- (void)resizeSubviewsWithOldSize:(NSSize)old { [self arrange]; }
+- (CGFloat)side {
+    [self arrange];
+    return NSWidth(_picture.frame);
+}
+- (void)arrange {
+    CGFloat width = NSWidth(self.bounds), room = width - 32, height = NSHeight(self.bounds);
+    CGFloat side = MAX(48, MIN(room, height - 200));
+    _picture.frame = NSMakeRect(round((width - side) / 2), 16, side, side);
+    CGFloat y = 16 + side + 12;
+    CGFloat tall = MIN(ceil([name.cell cellSizeForBounds:NSMakeRect(0, 0, room, 60)].height), 60);
+    name.frame = NSMakeRect(16, y, room, tall);
+    y += tall + 12;
+    tall = ceil([facts.cell cellSizeForBounds:NSMakeRect(0, 0, room, 600)].height);
+    facts.frame = NSMakeRect(16, y, room, MAX(0, MIN(tall, height - y - 8)));
+}
+// Each fact is a label and a value. Values line up in a second column and wrap inside it.
+- (void)show:(NSString *)title facts:(NSArray<NSArray<NSString *> *> *)rows {
+    name.stringValue = title;
+    name.toolTip = title;
+    NSMutableParagraphStyle *shape = [NSMutableParagraphStyle new];
+    shape.tabStops = @[[[NSTextTab alloc] initWithTextAlignment:NSTextAlignmentLeft location:76 options:@{}]];
+    shape.headIndent = 76;
+    shape.paragraphSpacing = 5;
+    NSDictionary *plain = @{NSFontAttributeName:[NSFont systemFontOfSize:12], NSParagraphStyleAttributeName:shape,
+                            NSForegroundColorAttributeName:NSColor.labelColor};
+    NSMutableDictionary *quiet = [plain mutableCopy];
+    quiet[NSForegroundColorAttributeName] = NSColor.secondaryLabelColor;
+    NSMutableAttributedString *all = [NSMutableAttributedString new];
+    for (NSArray<NSString *> *row in rows) {
+        if (all.length) [all appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n" attributes:plain]];
+        [all appendAttributedString:[[NSAttributedString alloc] initWithString:[row[0] stringByAppendingString:@"\t"] attributes:quiet]];
+        [all appendAttributedString:[[NSAttributedString alloc] initWithString:row[1] attributes:plain]];
+    }
+    facts.attributedStringValue = all;
+    [self arrange];
 }
 @end
 
 @interface Leaf : NSObject <NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate,
+                              NSCollectionViewDataSource, NSCollectionViewDelegate,
                               NSTextFieldDelegate, NSMenuDelegate, DropHost, ChangeHistory,
                               QLPreviewPanelDataSource, QLPreviewPanelDelegate> {
     leaf::Session session;
@@ -690,6 +1191,30 @@ static NSArray<NSDictionary *> *listFolder(NSString *p, BOOL hidden, NSError **e
     NSProgressIndicator *jobBar;
     NSMutableArray<Change *> *past, *future; // Changes that can be undone and redone.
     BOOL quitting;                  // Quit once the running jobs have stopped.
+    BOOL icons;                     // The icon view is showing instead of the list.
+    NSScrollView *gridBox;
+    FileGrid *grid;
+    CGFloat iconSide;               // The edge of a picture in the icon view.
+    PaneView *pane;                 // The preview pane on the right.
+    NSBox *paneRule;
+    NSUInteger paneRun;             // Counts what the pane shows, so late answers are dropped.
+    QLThumbnailGenerationRequest *paneAsking;
+    NSMutableArray<NSArray<NSString *> *> *paneFacts;
+    BOOL searching, seeking;        // Search results are on screen. The walk is still going.
+    BOOL searchCapped;
+    NSString *searchText;
+    NSMutableArray<NSDictionary *> *found;
+    NSSet<NSString *> *searchPick;  // Names to select once a repeated search is done.
+    StopFlag searchStop;
+    NSUInteger searchRun;
+    BOOL folderSizes;               // The Size column also shows what folders hold.
+    NSMutableDictionary<NSString *, NSNumber *> *sizes;   // Bytes by folder path. Kept between visits.
+    NSMutableDictionary<NSString *, NSNumber *> *sizeDue; // When a folder may be added up again.
+    NSMutableSet<NSString *> *sizing;                     // Folders being added up now.
+    NSMutableSet<NSString *> *touched;                    // Child folders whose contents changed.
+    BOOL remeasuring;               // A pass over the touched folders is scheduled.
+    StopFlag sizeStop;
+    dispatch_queue_t sizer;         // Folders are added up here one at a time.
 }
 - (void)refresh;
 - (void)openRow:(NSInteger)row inTab:(BOOL)newTab;
@@ -703,6 +1228,16 @@ static NSArray<NSDictionary *> *listFolder(NSString *p, BOOL hidden, NSError **e
 - (void)rename:(NSURL *)url to:(NSString *)entry;
 - (BOOL)cutPending;
 - (void)redrawRows;
+- (void)selectionChanged;
+- (void)endSearch;
+- (void)search:(NSString *)wanted;
+- (void)stopMeasuring;
+- (void)measure:(NSArray<NSDictionary *> *)rows onlyNew:(BOOL)onlyNew;
+- (NSString *)sizeText:(NSDictionary *)item;
+- (NSArray<NSDictionary *> *)targets:(id)sender;
+- (void)warn:(NSString *)title details:(NSArray<NSString *> *)details;
+- (void)changed:(NSString *)folder select:(NSArray<NSString *> *)names
+          title:(NSString *)title problems:(NSArray<NSString *> *)problems;
 - (void)folderEvents:(NSArray<NSString *> *)paths flags:(const FSEventStreamEventFlags *)flags count:(size_t)count;
 @end
 
@@ -736,6 +1271,10 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
     [file addItem:NSMenuItem.separatorItem];
     command(file, @"New Folder", self, @selector(newFolder:), @"n").keyEquivalentModifierMask = shifted;
     command(file, @"Rename…", self, @selector(renameItem:), @"\uF705").keyEquivalentModifierMask = 0;
+    command(file, @"Compress to ZIP", self, @selector(compressZip:), @"");
+    command(file, @"Compress to 7z", self, @selector(compress7z:), @"");
+    command(file, @"Extract", self, @selector(extractItems:), @"");
+    [file addItem:NSMenuItem.separatorItem];
     command(file, @"Properties", self, @selector(properties:), @"i");
     command(file, @"Show in Finder", self, @selector(reveal:), @"r").keyEquivalentModifierMask = shifted;
     command(file, @"Toggle Bookmark", self, @selector(bookmark:), @"d");
@@ -748,6 +1287,22 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
     command(edit, @"Move to Trash", nil, @selector(delete:), @"\x08");
     command(edit, @"Select All", nil, @selector(selectAll:), @"a");
     NSMenu *view = [self menu:@"View"];
+    command(view, @"as List", self, @selector(showAs:), @"1").tag = 0;
+    command(view, @"as Icons", self, @selector(showAs:), @"2").tag = 1;
+    command(view, @"Larger Icons", self, @selector(resizeIcons:), @"+").tag = 1;
+    // On most keyboards + needs Shift. The same key without it does the same.
+    NSMenuItem *plain = command(view, @"Larger Icons", self, @selector(resizeIcons:), @"=");
+    plain.tag = 1;
+    plain.hidden = plain.allowsKeyEquivalentWhenHidden = YES;
+    command(view, @"Smaller Icons", self, @selector(resizeIcons:), @"-").tag = -1;
+    [view addItem:NSMenuItem.separatorItem];
+    NSMenu *order = [[NSMenu alloc] initWithTitle:@"Sort By"];
+    [view addItemWithTitle:@"Sort By" action:NULL keyEquivalent:@""].submenu = order;
+    for (NSArray<NSString *> *each in @[@[@"Name", @"Name"], @[@"Date Modified", @"Modified"], @[@"Size", @"Size"]])
+        command(order, each[0], self, @selector(sortFromMenu:), @"").representedObject = each[1];
+    [view addItem:NSMenuItem.separatorItem];
+    command(view, @"Show Preview Pane", self, @selector(previewPane:), @"p").keyEquivalentModifierMask = shifted;
+    command(view, @"Show Folder Sizes", self, @selector(folderSizes:), @"");
     command(view, @"Show Bookmarks Bar", self, @selector(bookmarksBar:), @"b").keyEquivalentModifierMask = shifted;
     command(view, @"Show Hidden Files", self, @selector(hidden:), @".").keyEquivalentModifierMask = shifted;
     NSMenu *go = [self menu:@"Go"];
@@ -756,6 +1311,7 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
     command(go, @"Enclosing Folder", self, @selector(up:), @"\uF700");
     command(go, @"Edit Location", self, @selector(editPath:), @"l");
     command(go, @"Filter Folder", self, @selector(find:), @"f");
+    command(go, @"Search Subfolders", self, @selector(searchBelow:), @"f").keyEquivalentModifierMask = shifted;
     command(go, @"Reload", self, @selector(reload:), @"r");
     NSEventModifierFlags reverse = NSEventModifierFlagControl | NSEventModifierFlagShift;
     command(go, @"Next Tab", self, @selector(next:), @"\t").keyEquivalentModifierMask = NSEventModifierFlagControl;
@@ -894,6 +1450,7 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
     filter = [self field:at(W - 240, top + 51, 229, 26) mask:right icon:@"magnifyingglass"
                    label:@"Filter this folder"];
     filter.placeholderString = @"Filter this folder";
+    filter.superview.superview.toolTip = @"Type to filter this folder. Press Return to search its subfolders too.";
     favorites = [self strip:at(10, top + 90, W - 20, 30)];
     listRule = [self line:at(0, top + 124, W, 1) mask:NSViewMinYMargin];
 
@@ -909,11 +1466,13 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
     table.usesAlternatingRowBackgroundColors = YES;
     table.allowsColumnReordering = NO;
     table.columnAutoresizingStyle = NSTableViewFirstColumnOnlyAutoresizingStyle;
-    for (NSString *key in @[@"Name", @"Modified", @"Size"]) {
+    // Where says which subfolder a search result lies in. It shows only with search results.
+    for (NSString *key in @[@"Name", @"Where", @"Modified", @"Size"]) {
         NSTableColumn *column = [[NSTableColumn alloc] initWithIdentifier:key];
         column.headerCell = [[HeaderCell alloc] initTextCell:key];
         column.minWidth = 90;
         column.width = [key isEqual:@"Name"] ? W - 379 : ([key isEqual:@"Size"] ? 133 : 246);
+        column.hidden = [key isEqual:@"Where"];
         [table addTableColumn:column];
     }
     table.headerView.frame = NSMakeRect(0, 0, W, 30);
@@ -950,6 +1509,58 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
     list.documentView = table;
     [root addSubview:list];
     [table sizeToFit]; // Columns fill the list exactly, so the Name column follows window resizes.
+
+    // The icon view takes the place of the list. applySettings shows one of the two.
+    gridBox = [[NSScrollView alloc] initWithFrame:list.frame];
+    gridBox.hasVerticalScroller = YES;
+    gridBox.autohidesScrollers = YES;
+    gridBox.borderType = NSNoBorder;
+    gridBox.autoresizingMask = list.autoresizingMask;
+    gridBox.hidden = YES;
+    grid = [[FileGrid alloc] initWithFrame:gridBox.bounds];
+    NSCollectionViewFlowLayout *flow = [NSCollectionViewFlowLayout new];
+    flow.sectionInset = NSEdgeInsetsMake(10, 12, 10, 12);
+    flow.minimumInteritemSpacing = 4;
+    flow.minimumLineSpacing = 6;
+    grid.collectionViewLayout = flow;
+    [grid registerClass:IconItem.class forItemWithIdentifier:@"icon"];
+    grid.selectable = grid.allowsMultipleSelection = grid.allowsEmptySelection = YES;
+    grid.backgroundColors = @[NSColor.textBackgroundColor];
+    grid.dataSource = self;
+    grid.delegate = self;
+    grid.target = self;
+    grid.menu = table.menu;
+    [grid setDraggingSourceOperationMask:offered forLocal:YES];
+    [grid setDraggingSourceOperationMask:offered forLocal:NO];
+    [grid registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+    grid.middleClick = table.middleClick;
+    grid.doubleClick = ^(NSInteger index, NSEvent *event) {
+        if (index >= 0) [weakSelf openRow:index inTab:(event.modifierFlags & NSEventModifierFlagCommand) != 0];
+        else if ([NSUserDefaults.standardUserDefaults boolForKey:@"emptyGoesUp"]) [weakSelf up:nil];
+    };
+    grid.folderAt = ^NSString *(NSInteger index) {
+        Leaf *me = weakSelf;
+        if (!me || (NSUInteger)index >= me->visible.count) return nil;
+        return [me->visible[index][@"dir"] boolValue] ? [me->visible[index][@"URL"] path] : nil;
+    };
+    grid.typeSelect = ^(NSString *letters) { [weakSelf selectTyped:letters]; };
+    gridBox.documentView = grid;
+    [root addSubview:gridBox];
+    for (NSNotificationName name in @[NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification])
+        [NSNotificationCenter.defaultCenter addObserver:grid selector:@selector(restyle) name:name object:window];
+
+    pane = [[PaneView alloc] initWithFrame:NSMakeRect(W - kPaneWidth, 31, kPaneWidth, NSHeight(list.frame))];
+    pane.autoresizingMask = NSViewMinXMargin | NSViewHeightSizable;
+    pane.hidden = YES;
+    [root addSubview:pane];
+    paneRule = [self line:NSMakeRect(W - kPaneWidth - 1, 31, 1, NSHeight(list.frame)) mask:0];
+    paneRule.autoresizingMask = pane.autoresizingMask;
+    paneRule.hidden = YES;
+    sizer = dispatch_queue_create("local.leaf.sizes", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+    sizes = [NSMutableDictionary dictionary];
+    sizeDue = [NSMutableDictionary dictionary];
+    sizing = [NSMutableSet set];
+    touched = [NSMutableSet set];
     [self line:NSMakeRect(0, 30, W, 1) mask:0];
     status = [NSTextField labelWithString:@""];
     status.frame = NSMakeRect(15, 7, W - 30, 17);
@@ -999,7 +1610,7 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
         [NSHomeDirectory() stringByAppendingPathComponent:@"Desktop"],
         [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"],
         [NSHomeDirectory() stringByAppendingPathComponent:@"Downloads"], @"/Volumes"];
-    [prefs registerDefaults:@{@"bookmarksBar":@YES, @"emptyGoesUp":@YES}];
+    [prefs registerDefaults:@{@"bookmarksBar":@YES, @"emptyGoesUp":@YES, @"iconSize":@1}];
     NSString *savedKey = [prefs stringForKey:@"sortKey"];
     sortKey = [@[@"Modified", @"Size"] containsObject:savedKey] ? savedKey : @"Name";
     sortUp = [prefs objectForKey:@"sortAscending"] ? [prefs boolForKey:@"sortAscending"] : YES;
@@ -1147,10 +1758,11 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
     window.title = heading.stringValue = [@"Leaf  •  " stringByAppendingString:nameOf(p)];
     backButton.enabled = !session.current().previous.empty();
     forwardButton.enabled = !session.current().next.empty();
-    [window makeFirstResponder:table];
+    [self endSearch];
+    [self stopMeasuring];
+    [window makeFirstResponder:[self focus]];
     all = visible = @[];
-    [table deselectAll:nil];
-    [table reloadData];
+    [self reloadList];
     status.stringValue = @"Loading folder…";
     status.toolTip = nil;
     NSUInteger request = ++generation;
@@ -1158,27 +1770,68 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
     [self watch:p];
     NSString *orderKey = sortKey;
     BOOL orderUp = sortUp, hidden = showHidden;
+    NSDictionary *known = [[self weights] copy];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
         @autoreleasepool {
             NSError *error = nil;
-            NSArray<NSDictionary *> *ordered = sortRows(listFolder(p, hidden, &error), orderKey, orderUp);
+            NSArray<NSDictionary *> *ordered = sortRows(listFolder(p, hidden, &error), orderKey, orderUp, known);
             dispatch_async(dispatch_get_main_queue(), ^{
                 // A later navigation may have completed while a network volume was responding.
                 if (request != self->generation) return;
                 if (error) { [self failed:error]; return; }
                 // The sort may have changed while the folder was loading.
                 BOOL current = [orderKey isEqual:self->sortKey] && orderUp == self->sortUp;
-                self->all = current ? ordered : sortRows(ordered, self->sortKey, self->sortUp);
+                self->all = current ? ordered : sortRows(ordered, self->sortKey, self->sortUp, [self weights]);
                 self->loaded = YES;
+                [self measure:self->all onlyNew:NO];
                 [self filterRows];
             });
         }
     });
 }
+// The list or the icon view, whichever is showing. Both show `visible`.
+- (NSView *)focus { return icons ? grid : table; }
+- (NSIndexSet *)chosen {
+    if (!icons) return table.selectedRowIndexes;
+    NSMutableIndexSet *rows = [NSMutableIndexSet indexSet];
+    for (NSIndexPath *each in grid.selectionIndexPaths) [rows addIndex:each.item];
+    return rows;
+}
+- (void)pick:(NSIndexSet *)rows {
+    if (!icons) {
+        [table selectRowIndexes:rows byExtendingSelection:NO];
+        return;
+    }
+    NSMutableSet<NSIndexPath *> *paths = [NSMutableSet set];
+    [rows enumerateIndexesUsingBlock:^(NSUInteger row, BOOL *) {
+        [paths addObject:[NSIndexPath indexPathForItem:row inSection:0]];
+    }];
+    grid.selectionIndexPaths = paths;
+    [self selectionChanged]; // The icon view reports only what the user selects.
+}
+- (void)scrollTo:(NSUInteger)row {
+    if (!icons) [table scrollRowToVisible:row];
+    else if (row < visible.count) {
+        [grid layoutSubtreeIfNeeded];
+        [grid scrollToItemsAtIndexPaths:[NSSet setWithObject:[NSIndexPath indexPathForItem:row inSection:0]]
+                         scrollPosition:NSCollectionViewScrollPositionNearestHorizontalEdge];
+    }
+}
+// The row under a right-click, or -1 on empty space.
+- (NSInteger)clicked { return icons ? grid.clickedIndex : table.clickedRow; }
+- (void)reloadList {
+    if (icons) {
+        grid.selectionIndexPaths = [NSSet set];
+        [grid reloadData];
+    } else {
+        [table deselectAll:nil];
+        [table reloadData];
+    }
+}
 - (void)failed:(NSError *)error {
+    [self endSearch];
     all = visible = @[];
-    [table deselectAll:nil];
-    [table reloadData];
+    [self reloadList];
     status.stringValue = [NSString stringWithFormat:@"Cannot open folder. %@  Retry with ⌘R.", error.localizedDescription];
     status.toolTip = status.stringValue;
 }
@@ -1214,14 +1867,108 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
 // children can alter a row. A child folder's own change moves its date.
 - (void)folderEvents:(NSArray<NSString *> *)paths flags:(const FSEventStreamEventFlags *)flags count:(size_t)count {
     const FSEventStreamEventFlags wide = kFSEventStreamEventFlagRootChanged | kFSEventStreamEventFlagMustScanSubDirs;
+    BOOL rows = NO;
     for (size_t i = 0; i < count && i < paths.count; i++) {
         NSString *each = paths[i];
         while (each.length > 1 && [each hasSuffix:@"/"]) each = [each substringToIndex:each.length - 1];
-        if ((flags[i] & wide) || each.pathComponents.count <= watchDepth + 1) {
-            [self recheck];
-            return;
+        NSArray<NSString *> *parts = each.pathComponents;
+        if ((flags[i] & wide) || parts.count <= watchDepth + 1) rows = YES;
+        if (!folderSizes) continue;
+        // A change anywhere below a child folder alters what that folder holds.
+        if (flags[i] & wide) [touched addObjectsFromArray:[all valueForKey:@"Name"]];
+        else if (parts.count > watchDepth) [touched addObject:parts[watchDepth]];
+    }
+    if (touched.count && !remeasuring) {
+        remeasuring = YES;
+        [self performSelector:@selector(remeasure) withObject:nil afterDelay:1];
+    }
+    if (rows) [self recheck];
+}
+// Folder sizes. Each folder is added up in the background, one at a time. A size that is
+// already known stays on screen until its new value arrives. With onlyNew, folders that have
+// a size are left alone.
+- (NSDictionary<NSString *, NSNumber *> *)weights { return folderSizes ? sizes : nil; }
+- (void)measure:(NSArray<NSDictionary *> *)rows onlyNew:(BOOL)onlyNew {
+    if (!folderSizes) return;
+    if (!sizeStop) sizeStop = std::make_shared<std::atomic<bool>>(false);
+    StopFlag stop = sizeStop;
+    for (NSDictionary *row in rows) {
+        if (!holdsTree(row)) continue;
+        NSURL *url = row[@"URL"];
+        NSString *path = url.path;
+        if ([sizing containsObject:path] || (onlyNew && sizes[path])) continue;
+        [sizing addObject:path];
+        dispatch_async(sizer, ^{
+            if (stop->load()) return;
+            CFAbsoluteTime began = CFAbsoluteTimeGetCurrent();
+            long long bytes = bytesIn(url, *stop);
+            NSTimeInterval took = CFAbsoluteTimeGetCurrent() - began;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!stop->load()) [self sized:path bytes:bytes took:took];
+            });
+        });
+    }
+}
+- (void)sized:(NSString *)path bytes:(long long)bytes took:(NSTimeInterval)took {
+    [sizing removeObject:path];
+    sizes[path] = @(bytes);
+    // A folder that is slow to add up is not added up again for a while, however busy it is.
+    sizeDue[path] = @(NSProcessInfo.processInfo.systemUptime + MAX(5, took * 20));
+    NSUInteger row = [visible indexOfObjectPassingTest:^BOOL(NSDictionary *each, NSUInteger, BOOL *) {
+        return [[each[@"URL"] path] isEqual:path];
+    }];
+    if (row != NSNotFound && !icons)
+        [table reloadDataForRowIndexes:[NSIndexSet indexSetWithIndex:row]
+                         columnIndexes:[NSIndexSet indexSetWithIndex:[table columnWithIdentifier:@"Size"]]];
+    // Under Size the order settles once every folder is known.
+    if (!sizing.count && [sortKey isEqual:@"Size"]) {
+        NSArray<NSDictionary *> *ordered = sortRows(all, sortKey, sortUp, sizes);
+        if (searching || ![ordered isEqualToArray:all]) {
+            all = ordered;
+            [self filterRowsKeeping:YES];
         }
     }
+    if (row != NSNotFound && [[self chosen] containsIndex:row]) [self selectionChanged];
+}
+// Add up the child folders that changed, each no sooner than it is due.
+- (void)remeasure {
+    remeasuring = NO;
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime, next = 0;
+    NSMutableArray<NSDictionary *> *rows = [NSMutableArray array];
+    NSMutableSet<NSString *> *later = [NSMutableSet set];
+    for (NSDictionary *row in all) {
+        if (![touched containsObject:row[@"Name"]]) continue;
+        NSTimeInterval due = sizeDue[[row[@"URL"] path]].doubleValue;
+        if (due <= now) { [rows addObject:row]; continue; }
+        [later addObject:row[@"Name"]];
+        next = next ? MIN(next, due) : due;
+    }
+    touched = later;
+    [self measure:rows onlyNew:NO];
+    if (!later.count) return;
+    remeasuring = YES;
+    [self performSelector:@selector(remeasure) withObject:nil afterDelay:next - now + 0.1];
+}
+// Navigation and turning the setting off both end the work in hand.
+- (void)stopMeasuring {
+    if (sizeStop) sizeStop->store(true);
+    sizeStop = nullptr;
+    [sizing removeAllObjects];
+    [touched removeAllObjects];
+    remeasuring = NO;
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(remeasure) object:nil];
+    if (sizes.count > 20000) {
+        [sizes removeAllObjects];
+        [sizeDue removeAllObjects];
+    }
+}
+// What the Size column shows. A folder has a size once it has been added up.
+- (NSString *)sizeText:(NSDictionary *)item {
+    if (!folderSizes || !holdsTree(item)) return item[@"Size"];
+    NSString *path = [item[@"URL"] path];
+    NSNumber *known = sizes[path];
+    if (known) return [NSByteCountFormatter stringFromByteCount:known.longLongValue countStyle:NSByteCountFormatterCountStyleFile];
+    return [sizing containsObject:path] ? @"…" : @"—";
 }
 // Read the folder on screen again without disturbing the filter, the selection or the scroll
 // position. Changes that arrive during a read are folded into one more read.
@@ -1241,7 +1988,7 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
                 self->stale = NO;
                 if (request == self->generation) {
                     if (error) [self failed:error];
-                    else [self adopt:sortRows(rows, self->sortKey, self->sortUp)];
+                    else [self adopt:sortRows(rows, self->sortKey, self->sortUp, [self weights])];
                 }
                 if (again) [self recheck];
             });
@@ -1251,55 +1998,143 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
 - (void)adopt:(NSArray<NSDictionary *> *)rows {
     if (loaded && [rows isEqualToArray:all]) return;
     BOOL keep = loaded; // A recheck that overtook the first load behaves like that load.
-    if (keep && !pending) {
-        NSArray *chosen = [[self targets:nil] valueForKey:@"Name"];
-        if (chosen.count) pending = [NSSet setWithArray:chosen];
-    }
     all = rows;
     loaded = YES;
     status.toolTip = nil;
-    [self filterRowsKeeping:keep];
+    [self measure:rows onlyNew:YES];
+    // Search results are a picture of the moment the search ran. They stay as they are.
+    if (!searching) [self filterRowsKeeping:keep];
 }
 - (void)filterRows { [self filterRowsKeeping:NO]; }
-// With keep the list stays where it is scrolled. Otherwise it returns to the top or to the selection.
+// Puts the rows on screen: the search results, or the folder narrowed by the filter. With keep
+// the view stays where it is scrolled and holds on to its selection. Otherwise it returns to
+// the top or to the selection.
 - (void)filterRowsKeeping:(BOOL)keep {
+    NSSet<NSString *> *held = nil;
+    if (keep && !pending) held = [NSSet setWithArray:[[[self targets:nil] valueForKey:@"URL"] valueForKey:@"path"]];
     NSString *q = filter.stringValue;
-    visible = q.length ? [all filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:
+    if (searching) visible = sortRows(found, sortKey, sortUp, [self weights]);
+    else visible = q.length ? [all filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:
         ^BOOL(NSDictionary *row, NSDictionary *) {
             return [row[@"Name"] localizedCaseInsensitiveContainsString:q];
         }]] : all;
-    [table deselectAll:nil];
-    [table reloadData];
-    if (!keep && visible.count) [table scrollRowToVisible:0];
-    if (pending) {
-        NSIndexSet *rows = [visible indexesOfObjectsPassingTest:^BOOL(NSDictionary *row, NSUInteger, BOOL *) {
-            return [self->pending containsObject:row[@"Name"]];
-        }];
-        pending = nil;
-        if (rows.count) {
-            [table selectRowIndexes:rows byExtendingSelection:NO];
-            if (!keep) [table scrollRowToVisible:rows.firstIndex];
-        }
+    [self reloadList];
+    if (!keep && visible.count) [self scrollTo:0];
+    NSIndexSet *rows = nil;
+    if (pending) rows = [visible indexesOfObjectsPassingTest:^BOOL(NSDictionary *row, NSUInteger, BOOL *) {
+        return [self->pending containsObject:row[@"Name"]];
+    }];
+    else if (held.count) rows = [visible indexesOfObjectsPassingTest:^BOOL(NSDictionary *row, NSUInteger, BOOL *) {
+        return [held containsObject:[row[@"URL"] path]];
+    }];
+    pending = nil;
+    if (rows.count) {
+        [self pick:rows];
+        if (!keep) [self scrollTo:rows.firstIndex];
     }
     [self showCount];
+    [self selectionChanged];
 }
 - (void)showCount {
     if (status.toolTip) return; // The folder failed to load and its error stays up.
     size_t open = session.tabs().size();
-    status.stringValue = [NSString stringWithFormat:@"%lu of %lu items   •   %zu %@",
-        (unsigned long)visible.count, (unsigned long)all.count, open, open == 1 ? @"tab" : @"tabs"];
+    NSString *here = nameOf(text(session.current().path));
+    if (searching && seeking)
+        status.stringValue = [NSString stringWithFormat:@"Searching “%@” and its subfolders…   %lu found",
+            here, (unsigned long)visible.count];
+    else if (searching)
+        status.stringValue = [NSString stringWithFormat:@"%lu found in “%@” and its subfolders%@   •   Esc returns to the folder",
+            (unsigned long)visible.count, here, searchCapped ? @", the first ones only" : @""];
+    else status.stringValue = [NSString stringWithFormat:@"%lu of %lu items%@   •   %zu %@",
+        (unsigned long)visible.count, (unsigned long)all.count,
+        filter.stringValue.length ? @"   •   Return searches subfolders" : @"", open, open == 1 ? @"tab" : @"tabs"];
+}
+// Search in subfolders. Typing in the filter narrows the folder on screen. Return carries the
+// same text down the whole tree below it and the matches replace the listing until the text
+// changes, Escape is pressed or the folder is left.
+- (void)search:(NSString *)wanted {
+    wanted = [wanted stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!wanted.length || status.toolTip) { NSBeep(); return; }
+    NSSet<NSString *> *pick = pending;
+    pending = nil;
+    [self endSearch];
+    searching = seeking = YES;
+    searchCapped = NO;
+    searchText = wanted;
+    searchPick = pick;
+    found = [NSMutableArray array];
+    StopFlag stop = std::make_shared<std::atomic<bool>>(false);
+    searchStop = stop;
+    NSUInteger run = ++searchRun;
+    [table tableColumnWithIdentifier:@"Where"].hidden = NO;
+    [table sizeToFit];
+    [self filterRows];
+    NSString *folder = text(session.current().path);
+    BOOL hidden = showHidden;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        findBelow(folder, wanted, hidden, *stop, ^(NSArray<NSDictionary *> *batch, BOOL done, BOOL capped) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (run != self->searchRun || !self->searching) return;
+                [self->found addObjectsFromArray:batch];
+                if (done) {
+                    self->seeking = NO;
+                    self->searchCapped = capped;
+                    self->pending = self->searchPick;
+                    self->searchPick = nil;
+                }
+                if (batch.count || self->pending) [self filterRowsKeeping:YES];
+                else [self showCount];
+            });
+        });
+    });
+}
+// Stops a search and forgets its results. The caller puts the folder back on screen.
+- (void)endSearch {
+    if (searchStop) searchStop->store(true);
+    searchStop = nullptr;
+    searchRun++;
+    found = nil;
+    searchPick = nil;
+    if (!searching) return;
+    searching = seeking = NO;
+    [table tableColumnWithIdentifier:@"Where"].hidden = YES;
+    [table sizeToFit];
+}
+- (void)searchBelow:(id)sender {
+    if (filter.stringValue.length) {
+        [self search:filter.stringValue];
+        if (searching) [window makeFirstResponder:[self focus]];
+        return;
+    }
+    [filter selectText:nil];
+    if (!status.toolTip) status.stringValue = @"Type part of a name, then press Return to search this folder and its subfolders.";
+}
+// Escape in the list or the icon view. Leaves a search and clears the filter.
+- (void)clearFilter:(id)sender {
+    BOOL narrowed = searching || filter.stringValue.length;
+    filter.stringValue = @"";
+    [self endSearch];
+    if (narrowed && !status.toolTip) [self filterRows];
+    [window makeFirstResponder:[self focus]];
 }
 - (void)controlTextDidChange:(NSNotification *)note {
-    if (note.object == filter && !status.toolTip) [self filterRows];
+    if (note.object != filter || status.toolTip) return;
+    [self endSearch];
+    [self filterRows];
 }
-// Escape clears the filter or restores the location, then returns to the list.
+// Return in the filter searches the subfolders. Escape clears the filter or restores the
+// location, then returns to the list.
 - (BOOL)control:(NSControl *)control textView:(NSTextView *)view doCommandBySelector:(SEL)action {
+    if (control == filter && action == @selector(insertNewline:)) {
+        [self searchBelow:nil];
+        return YES;
+    }
     if (action != @selector(cancelOperation:)) return NO;
-    if (control == filter) {
-        filter.stringValue = @"";
-        if (!status.toolTip) [self filterRows];
-    } else location.stringValue = text(session.current().path);
-    [window makeFirstResponder:table];
+    if (control == filter) [self clearFilter:nil];
+    else {
+        location.stringValue = text(session.current().path);
+        [window makeFirstResponder:[self focus]];
+    }
     return YES;
 }
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)view { return visible.count; }
@@ -1307,22 +2142,37 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
 - (NSString *)tableView:(NSTableView *)view typeSelectStringForTableColumn:(NSTableColumn *)column row:(NSInteger)row {
     return [column.identifier isEqual:@"Name"] && (NSUInteger)row < visible.count ? visible[row][@"Name"] : nil;
 }
+// The icon view has no type to select of its own. The first name that starts with the letters wins.
+- (void)selectTyped:(NSString *)letters {
+    NSStringCompareOptions loose = NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch | NSAnchoredSearch;
+    NSUInteger row = [visible indexOfObjectPassingTest:^BOOL(NSDictionary *each, NSUInteger, BOOL *) {
+        return [each[@"Name"] rangeOfString:letters options:loose].location != NSNotFound;
+    }];
+    if (row == NSNotFound) return;
+    [self pick:[NSIndexSet indexSetWithIndex:row]];
+    [self scrollTo:row];
+}
 // A click on a column header sorts by it. A second click reverses the order. Names start
-// ascending. Dates and sizes start with the newest and the largest.
+// ascending. Dates and sizes start with the newest and the largest. Search results are not
+// sorted by where they lie.
 - (void)tableView:(NSTableView *)view didClickTableColumn:(NSTableColumn *)column {
-    if ([column.identifier isEqual:sortKey]) sortUp = !sortUp;
+    if (![column.identifier isEqual:@"Where"]) [self sortBy:column.identifier];
+}
+- (void)sortFromMenu:(NSMenuItem *)sender { [self sortBy:sender.representedObject]; }
+- (void)sortBy:(NSString *)key {
+    if ([key isEqual:sortKey]) sortUp = !sortUp;
     else {
-        sortKey = column.identifier;
+        sortKey = key;
         sortUp = [sortKey isEqual:@"Name"];
     }
     NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
     [prefs setObject:sortKey forKey:@"sortKey"];
     [prefs setBool:sortUp forKey:@"sortAscending"];
     [self showSort];
-    if (!all.count) return;
+    if (!all.count && !searching) return;
     NSArray *chosen = [[self targets:nil] valueForKey:@"Name"];
     pending = chosen.count ? [NSSet setWithArray:chosen] : nil;
-    all = sortRows(all, sortKey, sortUp);
+    all = sortRows(all, sortKey, sortUp, [self weights]);
     [self filterRows];
 }
 - (void)showSort {
@@ -1342,15 +2192,16 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
                  proposedRow:(NSInteger)row proposedDropOperation:(NSTableViewDropOperation)spot {
     NSString *folder = [self folderAtRow:row spot:spot];
     if (!folder) [view setDropRow:-1 dropOperation:NSTableViewDropOn];
-    return [self dropKind:info into:folder ?: text(session.current().path)];
+    return [self dropKind:info into:folder];
 }
 - (BOOL)tableView:(NSTableView *)view acceptDrop:(id<NSDraggingInfo>)info row:(NSInteger)row
     dropOperation:(NSTableViewDropOperation)spot {
-    return [self acceptDrop:info into:[self folderAtRow:row spot:spot] ?: text(session.current().path)];
+    return [self acceptDrop:info into:[self folderAtRow:row spot:spot]];
 }
 // What dropping files into a folder would do. Like Finder, a drop moves within a volume and
 // copies across volumes. Option copies. Command moves.
 - (NSDragOperation)dropKind:(id<NSDraggingInfo>)info into:(NSString *)folder {
+    if (!folder) folder = text(session.current().path);
     NSArray<NSURL *> *urls = fileURLs(info.draggingPasteboard);
     if (!urls.count) return NSDragOperationNone;
     BOOL allHere = YES;
@@ -1370,6 +2221,7 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
     return mask & NSDragOperationCopy ? NSDragOperationCopy : NSDragOperationNone;
 }
 - (BOOL)acceptDrop:(id<NSDraggingInfo>)info into:(NSString *)folder {
+    if (!folder) folder = text(session.current().path);
     NSDragOperation kind = [self dropKind:info into:folder];
     if (kind == NSDragOperationNone) return NO;
     [self transfer:fileURLs(info.draggingPasteboard) to:folder moving:kind == NSDragOperationMove];
@@ -1387,18 +2239,21 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
         NSTextField *label = [NSTextField labelWithString:@""];
         label.frame = NSMakeRect(left,5,column.width-left-4,18);
         label.autoresizingMask = NSViewWidthSizable;
-        label.lineBreakMode = NSLineBreakByTruncatingMiddle;
+        // A long path keeps its end, the folder nearest to the item.
+        label.lineBreakMode = [key isEqual:@"Where"] ? NSLineBreakByTruncatingHead : NSLineBreakByTruncatingMiddle;
         label.font = [NSFont systemFontOfSize:13];
         [cell addSubview:label];
         cell.textField = label;
         if (first) {
             NSImageView *icon = [[NSImageView alloc] initWithFrame:NSMakeRect(15,3,26,21)];
+            [icon unregisterDraggedTypes]; // A drop on the icon belongs to the list.
             [cell addSubview:icon];
             cell.imageView = icon;
         }
     }
-    cell.textField.stringValue = item[key];
-    cell.toolTip = item[key];
+    NSString *value = [key isEqual:@"Size"] ? [self sizeText:item] : item[key] ?: @"";
+    cell.textField.stringValue = value;
+    cell.toolTip = value;
     cell.alphaValue = [self cutPending] && [cutPaths containsObject:[item[@"URL"] path]] ? 0.45 : 1;
     if (first) {
         BOOL dir = [item[@"dir"] boolValue];
@@ -1406,6 +2261,42 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
         cell.imageView.contentTintColor = dir ? accentColor() : nil;
     }
     return cell;
+}
+// The icon view shows the same rows. A file starts with the icon of its type and takes a
+// picture of its own contents when Quick Look has one.
+- (NSInteger)collectionView:(NSCollectionView *)view numberOfItemsInSection:(NSInteger)section { return visible.count; }
+- (NSCollectionViewItem *)collectionView:(NSCollectionView *)view itemForRepresentedObjectAtIndexPath:(NSIndexPath *)path {
+    IconItem *holder = [view makeItemWithIdentifier:@"icon" forIndexPath:path];
+    [self fill:holder with:visible[path.item]];
+    return holder;
+}
+- (void)fill:(IconItem *)holder with:(NSDictionary *)item {
+    IconCell *cell = (IconCell *)holder.view;
+    NSURL *url = item[@"URL"];
+    BOOL dir = [item[@"dir"] boolValue];
+    [holder stopAsking];
+    holder.representedObject = url;
+    cell.side = iconSide;
+    cell.label.stringValue = item[@"Name"];
+    cell.toolTip = item[@"Where"] ? url.path : item[@"Name"];
+    cell.alphaValue = [self cutPending] && [cutPaths containsObject:url.path] ? 0.45 : 1;
+    cell.picture.image = dir ? symbol(@"folder.fill", @"Folder", iconSide * 0.68) : fileIcon(item);
+    cell.picture.contentTintColor = dir ? accentColor() : nil;
+    if (!dir && ![item[@"own"] boolValue]) {
+        __weak IconItem *weak = holder;
+        holder.asking = picture(item, iconSide, window.backingScaleFactor, ^(NSImage *made) {
+            IconItem *still = weak;
+            if ([still.representedObject isEqual:url]) ((IconCell *)still.view).picture.image = made;
+        });
+    }
+    cell.needsLayout = YES;
+    [cell restyle];
+}
+- (void)collectionView:(NSCollectionView *)view didSelectItemsAtIndexPaths:(NSSet<NSIndexPath *> *)paths { [self selectionChanged]; }
+- (void)collectionView:(NSCollectionView *)view didDeselectItemsAtIndexPaths:(NSSet<NSIndexPath *> *)paths { [self selectionChanged]; }
+- (BOOL)collectionView:(NSCollectionView *)view canDragItemsAtIndexPaths:(NSSet<NSIndexPath *> *)paths withEvent:(NSEvent *)event { return YES; }
+- (id<NSPasteboardWriting>)collectionView:(NSCollectionView *)view pasteboardWriterForItemAtIndexPath:(NSIndexPath *)path {
+    return (NSUInteger)path.item < visible.count ? visible[path.item][@"URL"] : nil;
 }
 
 - (void)navigate:(NSString *)p newTab:(BOOL)create {
@@ -1490,20 +2381,26 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
 - (NSArray<NSDictionary *> *)targets:(id)sender {
     if ([sender isKindOfClass:NSMenuItem.class] && [[sender representedObject] isKindOfClass:NSArray.class])
         return [sender representedObject];
-    NSIndexSet *rows = [table.selectedRowIndexes indexesPassingTest:^BOOL(NSUInteger row, BOOL *) {
+    NSIndexSet *rows = [[self chosen] indexesPassingTest:^BOOL(NSUInteger row, BOOL *) {
         return row < self->visible.count;
     }];
     return [visible objectsAtIndexes:rows];
+}
+// The archives among some items. Leaf unpacks these.
+- (NSArray<NSDictionary *> *)archivesIn:(NSArray<NSDictionary *> *)items {
+    return [items filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSDictionary *item, NSDictionary *) {
+        return ![item[@"dir"] boolValue] && ![item[@"own"] boolValue] && archiveStem(item[@"Name"]) != nil;
+    }]];
 }
 // Right-click menu. On a row it covers that row, or the whole selection when the row is part
 // of it. On empty space it covers the current folder. Each entry carries its items, so a
 // listing that reloads while the menu is open cannot redirect the action.
 - (void)menuNeedsUpdate:(NSMenu *)menu {
     [menu removeAllItems];
-    NSInteger row = table.clickedRow;
+    NSInteger row = [self clicked];
     BOOL onRow = row >= 0 && (NSUInteger)row < visible.count;
     NSArray<NSDictionary *> *items = @[];
-    if (onRow) items = [table.selectedRowIndexes containsIndex:row] ? [self targets:nil] : @[visible[row]];
+    if (onRow) items = [[self chosen] containsIndex:row] ? [self targets:nil] : @[visible[row]];
     BOOL single = items.count == 1, folder = single && [items[0][@"dir"] boolValue];
     auto add = [&](NSString *title, SEL action) {
         NSMenuItem *entry = command(menu, title, self, action, @"");
@@ -1525,6 +2422,7 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
     if (folder) add(@"Open in New Tab", @selector(openInTabFromMenu:));
     if (single) [menu addItemWithTitle:@"Open With" action:NULL keyEquivalent:@""].submenu = [self appsFor:items[0][@"URL"]];
     add(@"Quick Look", @selector(quickLook:));
+    if (single && searching) add(@"Open Enclosing Folder", @selector(openParent:));
     rule();
     add(@"Cut", @selector(cutItems:));
     add(@"Copy", @selector(copyItems:));
@@ -1532,6 +2430,13 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
     rule();
     if (single) add(@"Rename…", @selector(renameItem:));
     add(@"Move to Trash", @selector(trashItems:));
+    rule();
+    add(@"Compress to ZIP", @selector(compressZip:));
+    add(@"Compress to 7z", @selector(compress7z:));
+    NSArray<NSDictionary *> *packed = [self archivesIn:items];
+    if (packed.count == items.count)
+        add(single ? [NSString stringWithFormat:@"Extract to “%@”", archiveStem(items[0][@"Name"])]
+                   : [NSString stringWithFormat:@"Extract %lu Archives", (unsigned long)items.count], @selector(extractItems:));
     rule();
     add(@"Show in Finder", @selector(reveal:));
     add(single ? @"Copy Path" : @"Copy Paths", @selector(copyPaths:));
@@ -1545,6 +2450,13 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
 }
 - (void)openFromMenu:(NSMenuItem *)sender { [self openItem:[self targets:sender].firstObject inTab:NO]; }
 - (void)openInTabFromMenu:(NSMenuItem *)sender { [self openItem:[self targets:sender].firstObject inTab:YES]; }
+// From a search result: go to the folder it lies in and select it there.
+- (void)openParent:(id)sender {
+    NSURL *url = [self targets:sender].firstObject[@"URL"];
+    if (!url) { NSBeep(); return; }
+    pending = [NSSet setWithObject:url.lastPathComponent];
+    [self navigate:url.path.stringByDeletingLastPathComponent newTab:NO];
+}
 - (void)copyPaths:(id)sender {
     NSArray *lines = [[[self targets:sender] valueForKey:@"URL"] valueForKey:@"path"];
     if (!lines.count) return;
@@ -1577,16 +2489,23 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
 - (BOOL)cutPending { return cutPaths && clipboard().changeCount == cutChange; }
 - (void)redrawRows {
     if (!visible.count) return;
-    [table reloadDataForRowIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, visible.count)]
-                     columnIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, table.numberOfColumns)]];
+    if (!icons) {
+        [table reloadDataForRowIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, visible.count)]
+                         columnIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, table.numberOfColumns)]];
+        return;
+    }
+    for (IconItem *holder in grid.visibleItems) {
+        NSIndexPath *path = [grid indexPathForItem:holder];
+        if (path && (NSUInteger)path.item < visible.count) [self fill:holder with:visible[path.item]];
+    }
 }
-// Reload the folder if it is still showing, select what changed and report failures.
+// Reload the folder if it is still showing, select what changed and report failures. Search
+// results are gathered again, wherever the change was made.
 - (void)changed:(NSString *)folder select:(NSArray<NSString *> *)names
           title:(NSString *)title problems:(NSArray<NSString *> *)problems {
-    if ([folder isEqual:text(session.current().path)]) {
-        pending = names.count ? [NSSet setWithArray:names] : nil;
-        [self refresh];
-    }
+    if (searching || [folder isEqual:text(session.current().path)]) pending = names.count ? [NSSet setWithArray:names] : nil;
+    if (searching) [self search:searchText];
+    else if ([folder isEqual:text(session.current().path)]) [self refresh];
     [self warn:title details:problems];
 }
 - (void)place:(id)sender cut:(BOOL)cut {
@@ -1649,19 +2568,27 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
     }
     if (!show) return;
     int count = job->count, index = MIN(MAX(job->index.load(), 1), MAX(count, 1));
-    long long total = job->total, done = MIN(job->done.load(), total);
+    long long total = job->total, done = job->done;
+    if (total > 0) done = MIN(done, total);
     BOOL measured = job.bytes && job->sized && total > 0;
+    BOOL counted = !job.bytes && total > 0; // An archive job that knows how many entries it has.
     NSMutableString *line = [NSMutableString stringWithString:job->stop ? @"Stopping" : job.verb];
     if (job.bytes && !job->sized && !job->stop) [line setString:@"Preparing"];
     else if (count > 1) [line appendFormat:@" %d of %d", index, count];
+    auto plural = [](long long number) {
+        return [NSString stringWithFormat:@"%@ %@", [NSNumberFormatter localizedStringFromNumber:@(number)
+            numberStyle:NSNumberFormatterDecimalStyle], number == 1 ? @"item" : @"items"];
+    };
     if (measured)
         [line appendFormat:@"  ·  %@ of %@", [NSByteCountFormatter stringFromByteCount:done countStyle:NSByteCountFormatterCountStyleFile],
             [NSByteCountFormatter stringFromByteCount:total countStyle:NSByteCountFormatterCountStyleFile]];
+    else if (counted) [line appendFormat:@"  ·  %lld of %@", done, plural(total)];
+    else if (!job.bytes && done > 0) [line appendFormat:@"  ·  %@", plural(done)];
     if (jobs.count > 1) [line appendFormat:@"  ·  %lu waiting", (unsigned long)jobs.count - 1];
     jobText.stringValue = line;
-    BOOL known = measured || (!job.bytes && count > 1);
+    BOOL known = measured || counted || (!job.bytes && count > 1);
     jobBar.indeterminate = !known;
-    if (known) jobBar.doubleValue = measured ? (double)done / total : (double)(index - 1) / count;
+    if (known) jobBar.doubleValue = measured || counted ? (double)done / total : (double)(index - 1) / count;
     else [jobBar startAnimation:nil];
 }
 - (void)stopJob:(id)sender {
@@ -1738,7 +2665,7 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
                 if (step.kind != StepRestore && [now.path.stringByDeletingLastPathComponent isEqual:showing])
                     [names addObject:now.lastPathComponent];
             }
-            if (names.count) [self changed:showing select:names title:@"" problems:nil];
+            if (names.count || self->searching) [self changed:showing select:names title:@"" problems:nil];
             else [self recheck];
             [self warn:redo ? @"Some changes could not be redone." : @"Some changes could not be undone." details:problems];
         });
@@ -1754,12 +2681,12 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
         NSMutableArray *made = [NSMutableArray array], *problems = [NSMutableArray array];
         NSMutableArray<Step *> *reverse = [NSMutableArray array];
         NSMutableSet *emptied = [NSMutableSet set];
-        NSMutableArray<NSNumber *> *sizes = [NSMutableArray array];
+        NSMutableArray<NSNumber *> *lengths = [NSMutableArray array];
         if (!moving) {
             long long sum = 0;
             for (NSURL *source in sources) {
-                [sizes addObject:@(bytesIn(source, job))];
-                sum += sizes.lastObject.longLongValue;
+                [lengths addObject:@(bytesIn(source, job->stop))];
+                sum += lengths.lastObject.longLongValue;
             }
             job->total = sum;
             job->sized = true;
@@ -1769,7 +2696,7 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
         for (NSUInteger i = 0; i < sources.count && !job->stop; i++) {
             NSURL *source = sources[i];
             job->index = (int)i + 1;
-            long long size = moving ? 0 : sizes[i].longLongValue;
+            long long size = moving ? 0 : lengths[i].longLongValue;
             NSString *from = source.path;
             if (moving && [from.stringByDeletingLastPathComponent isEqual:here]) continue;
             BOOL isFolder = NO;
@@ -1816,6 +2743,105 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
                 [self warn:moving ? @"The move was stopped." : @"The copy was stopped." details:report];
             } else [self warn:moving ? @"Some items could not be moved." : @"Some items could not be copied."
                       details:problems];
+        });
+    });
+}
+// Archives. The tool runs as a job, so it shows progress and can be stopped. An archive is
+// written beside its first item under a free name. Each archive unpacks into a new folder of
+// its own beside it, so nothing that is already there can be touched.
+- (void)compressZip:(id)sender { [self compress:[self targets:sender] format:@"zip"]; }
+- (void)compress7z:(id)sender { [self compress:[self targets:sender] format:@"7zip"]; }
+- (void)compress:(NSArray<NSDictionary *> *)items format:(NSString *)format {
+    if (!items.count) { NSBeep(); return; }
+    NSArray<NSURL *> *sources = [items valueForKey:@"URL"];
+    NSURL *folder = sources[0].URLByDeletingLastPathComponent;
+    // One item lends the archive its name. A file gives up its extension, so the folder the
+    // archive later unpacks into does not look like a file.
+    NSString *stem = @"Archive";
+    if (items.count == 1) {
+        NSString *name = items[0][@"Name"], *bare = name.stringByDeletingPathExtension;
+        stem = [items[0][@"dir"] boolValue] || !bare.length ? name : bare;
+    }
+    NSString *ending = [format isEqual:@"zip"] ? @"zip" : @"7z";
+    Job *job = [self queue:@"Compressing" count:1 bytes:NO];
+    dispatch_async(worker, ^{
+        long long entries = 0;
+        for (NSURL *source in sources) entries += entriesIn(source, job->stop);
+        job->total = entries;
+        NSURL *target = freeURL(folder, [stem stringByAppendingPathExtension:ending], NO, NO);
+        // Leaf creates the file, and only if nothing has that name. The tool writes into it
+        // through /dev/stdout. Asked to write to "-" it would pad the archive with zeros.
+        int file = open(target.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL, 0644);
+        NSString *why = file < 0 ? @(strerror(errno)) : nil;
+        BOOL unfinished = NO;
+        if (file >= 0) {
+            // Names are given as ./name and stored without it, so a name cannot pass for an option.
+            // Archives stay free of Mac-only extras that turn up as clutter on other systems.
+            NSMutableArray<NSString *> *arguments = [@[@"-c", @"--format", format, @"--no-mac-metadata",
+                @"--exclude", @".DS_Store", @"-v", @"-s", @",^\\./,,", @"-f", @"/dev/stdout"] mutableCopy];
+            for (NSURL *source in sources)
+                [arguments addObjectsFromArray:@[@"-C", source.URLByDeletingLastPathComponent.path,
+                                                 [@"./" stringByAppendingString:source.lastPathComponent]]];
+            NSFileHandle *output = [[NSFileHandle alloc] initWithFileDescriptor:file closeOnDealloc:YES];
+            why = runTar(arguments, output, job);
+            [output closeFile];
+            // Half an archive looks like a whole one, so it leaves through the Trash.
+            if (why) unfinished = [[NSFileManager new] trashItemAtURL:target resultingItemURL:nil error:nullptr];
+        }
+        BOOL stopped = job->stop;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self finish:job];
+            if (!why) [self note:@"Compress" steps:@[[Step kind:StepTrash from:target to:nil]]];
+            [self changed:folder.path select:why ? nil : @[target.lastPathComponent] title:@"" problems:nil];
+            NSMutableArray<NSString *> *report = [NSMutableArray array];
+            if (why && !stopped) [report addObject:why];
+            if (unfinished) [report addObject:@"The unfinished archive is in the Trash."];
+            [self warn:stopped ? @"Compressing was stopped." : @"The archive could not be created." details:report];
+        });
+    });
+}
+- (void)extractItems:(id)sender {
+    NSArray<NSURL *> *archives = [[self archivesIn:[self targets:sender]] valueForKey:@"URL"];
+    if (!archives.count) { NSBeep(); return; }
+    Job *job = [self queue:@"Extracting" count:archives.count bytes:NO];
+    dispatch_async(worker, ^{
+        NSFileManager *files = [NSFileManager new];
+        NSMutableArray<NSString *> *made = [NSMutableArray array], *problems = [NSMutableArray array];
+        NSMutableArray<Step *> *reverse = [NSMutableArray array];
+        NSUInteger unfinished = 0;
+        for (NSUInteger i = 0; i < archives.count && !job->stop; i++) {
+            NSURL *archive = archives[i];
+            job->index = (int)i + 1;
+            NSURL *target = freeURL(archive.URLByDeletingLastPathComponent, archiveStem(archive.lastPathComponent), YES, NO);
+            NSError *error = nil;
+            if (![files createDirectoryAtURL:target withIntermediateDirectories:NO attributes:nil error:&error]) {
+                [problems addObject:error.localizedDescription];
+                continue;
+            }
+            // The tool refuses entries that point outside the folder it unpacks into.
+            NSString *why = runTar(@[@"-x", @"-v", @"-f", archive.path, @"-C", target.path], nil, job);
+            if (!why) {
+                passQuarantine(archive, target);
+                [made addObject:target.lastPathComponent];
+                [reverse addObject:[Step kind:StepTrash from:target to:nil]];
+                continue;
+            }
+            // Part of an archive looks like all of it, so it leaves through the Trash.
+            if ([files trashItemAtURL:target resultingItemURL:nil error:nullptr]) unfinished++;
+            if (!job->stop) [problems addObject:[NSString stringWithFormat:@"“%@” was not extracted. %@", archive.lastPathComponent, why]];
+        }
+        BOOL stopped = job->stop;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self finish:job];
+            [self note:@"Extract" steps:reverse];
+            [self changed:archives[0].path.stringByDeletingLastPathComponent select:made title:@"" problems:nil];
+            NSMutableArray<NSString *> *report = [NSMutableArray array];
+            if (stopped) [report addObject:[NSString stringWithFormat:@"%lu of %lu %@ extracted.", (unsigned long)made.count,
+                (unsigned long)archives.count, archives.count == 1 ? @"archive was" : @"archives were"]];
+            [report addObjectsFromArray:problems];
+            if (unfinished) [report addObject:unfinished == 1 ? @"The unfinished folder is in the Trash."
+                                                              : @"The unfinished folders are in the Trash."];
+            [self warn:stopped ? @"Extracting was stopped." : @"Some archives could not be extracted." details:report];
         });
     });
 }
@@ -1951,9 +2977,9 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
         @[@"Size", size], @[@"Created", when(facts[NSFileCreationDate])],
         @[@"Modified", when(facts[NSFileModificationDate])], @[@"Permissions", access],
         @[@"Owner", facts[NSFileOwnerAccountName] ?: @"—"]];
-    NSGridView *grid = [NSGridView gridViewWithNumberOfColumns:2 rows:0];
-    grid.rowSpacing = 6;
-    grid.columnSpacing = 10;
+    NSGridView *sheet = [NSGridView gridViewWithNumberOfColumns:2 rows:0];
+    sheet.rowSpacing = 6;
+    sheet.columnSpacing = 10;
     NSTextField *sizeLabel = nil;
     for (NSArray<NSString *> *row in rows) {
         NSTextField *key = [NSTextField labelWithString:row[0]];
@@ -1962,16 +2988,16 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
         value.selectable = YES;
         value.lineBreakMode = NSLineBreakByTruncatingMiddle;
         value.toolTip = row[1];
-        [grid addRowWithViews:@[key, value]];
+        [sheet addRowWithViews:@[key, value]];
         if ([row[0] isEqual:@"Size"]) sizeLabel = value;
     }
-    [grid columnAtIndex:0].xPlacement = NSGridCellPlacementTrailing;
-    [grid columnAtIndex:1].width = 300;
-    [grid setFrameSize:grid.fittingSize];
+    [sheet columnAtIndex:0].xPlacement = NSGridCellPlacementTrailing;
+    [sheet columnAtIndex:1].width = 300;
+    [sheet setFrameSize:sheet.fittingSize];
     NSAlert *alert = [NSAlert new];
     alert.messageText = nameOf(url.path);
     alert.icon = [NSWorkspace.sharedWorkspace iconForFile:url.path];
-    alert.accessoryView = grid;
+    alert.accessoryView = sheet;
     [alert addButtonWithTitle:@"Done"];
     auto closed = std::make_shared<std::atomic<bool>>(false);
     [alert beginSheetModalForWindow:window completionHandler:^(NSModalResponse) { closed->store(true); }];
@@ -1979,26 +3005,29 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
     // Add up a folder in the background. Closing the sheet stops the walk.
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
         long long total = 0;
-        unsigned long long found = 0;
+        unsigned long long seen = 0;
         NSDirectoryEnumerator<NSURL *> *walk = [[NSFileManager new] enumeratorAtURL:url
             includingPropertiesForKeys:@[NSURLIsRegularFileKey, NSURLFileSizeKey] options:0
             errorHandler:^BOOL(NSURL *, NSError *) { return YES; }];
         for (NSURL *each in walk) {
             if (closed->load()) return;
-            found++;
+            seen++;
             NSNumber *regular = nil, *length = nil;
             [each getResourceValue:&regular forKey:NSURLIsRegularFileKey error:nullptr];
             if (regular.boolValue && [each getResourceValue:&length forKey:NSURLFileSizeKey error:nullptr])
                 total += length.longLongValue;
         }
         dispatch_async(dispatch_get_main_queue(), ^{
-            sizeLabel.stringValue = [NSString stringWithFormat:@"%@ in %@ %@", amount(total), count(found),
-                                                               found == 1 ? @"item" : @"items"];
+            sizeLabel.stringValue = [NSString stringWithFormat:@"%@ in %@ %@", amount(total), count(seen),
+                                                               seen == 1 ? @"item" : @"items"];
             sizeLabel.toolTip = sizeLabel.stringValue;
         });
     });
 }
-- (void)openSelection:(id)sender { [self openRow:table.selectedRow inTab:NO]; }
+- (void)openSelection:(id)sender {
+    NSIndexSet *rows = [self chosen];
+    [self openRow:rows.count ? rows.lastIndex : -1 inTab:NO];
+}
 // Quick Look previews the selection. Space or ⌘Y opens and closes the panel. The panel finds
 // this object through the responder chain.
 - (void)quickLook:(id)sender {
@@ -2014,9 +3043,9 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
             return [items containsObject:row];
         }];
         if (!rows.count) { NSBeep(); return; }
-        if (![rows isEqualToIndexSet:table.selectedRowIndexes]) [table selectRowIndexes:rows byExtendingSelection:NO];
+        if (![rows isEqualToIndexSet:[self chosen]]) [self pick:rows];
     }
-    [window makeFirstResponder:table];
+    [window makeFirstResponder:[self focus]];
     [QLPreviewPanel.sharedPreviewPanel makeKeyAndOrderFront:nil];
 }
 - (BOOL)acceptsPreviewPanelControl:(QLPreviewPanel *)panel { return YES; }
@@ -2030,31 +3059,123 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
     NSArray<NSDictionary *> *items = [self targets:nil];
     return i >= 0 && (NSUInteger)i < items.count ? items[i][@"URL"] : nil;
 }
-// Up and Down keep moving through the list while the panel has the keyboard.
+// The arrows keep moving through the items while the panel has the keyboard. In the icon view
+// Left and Right move too, unless the panel needs them to step through several previews.
 - (BOOL)previewPanel:(QLPreviewPanel *)panel handleEvent:(NSEvent *)event {
-    if (event.type != NSEventTypeKeyDown || (event.keyCode != 125 && event.keyCode != 126)) return NO;
-    [table keyDown:event];
+    if (event.type != NSEventTypeKeyDown) return NO;
+    BOOL upDown = event.keyCode == 125 || event.keyCode == 126;
+    BOOL sideways = (event.keyCode == 123 || event.keyCode == 124) && icons && [self chosen].count < 2;
+    if (!upDown && !sideways) return NO;
+    [[self focus] keyDown:event];
     return YES;
 }
-// The panel grows out of the row's icon.
+// The panel grows out of the item's icon.
 - (NSRect)previewPanel:(QLPreviewPanel *)panel sourceFrameOnScreenForPreviewItem:(id<QLPreviewItem>)item {
     NSUInteger row = [visible indexOfObjectPassingTest:^BOOL(NSDictionary *each, NSUInteger, BOOL *) {
         return [each[@"URL"] isEqual:item];
     }];
-    if (row == NSNotFound || !NSIntersectsRect([table rectOfRow:row], table.visibleRect)) return NSZeroRect;
-    NSTableCellView *cell = [table viewAtColumn:0 row:row makeIfNecessary:NO];
-    NSView *icon = cell.imageView;
+    if (row == NSNotFound) return NSZeroRect;
+    NSView *icon = nil;
+    if (icons) icon = ((IconCell *)[grid itemAtIndexPath:[NSIndexPath indexPathForItem:row inSection:0]].view).picture;
+    else if (NSIntersectsRect([table rectOfRow:row], table.visibleRect))
+        icon = ((NSTableCellView *)[table viewAtColumn:0 row:row makeIfNecessary:NO]).imageView;
     return icon ? [window convertRectToScreen:[icon convertRect:icon.bounds toView:nil]] : NSZeroRect;
 }
 - (void)showLooks {
     if (QLPreviewPanel.sharedPreviewPanelExists && QLPreviewPanel.sharedPreviewPanel.isVisible)
         [QLPreviewPanel.sharedPreviewPanel reloadData];
+    [self showPane];
 }
-// A reload clears and restores the selection, so the panel is told once the list has settled.
-- (void)tableViewSelectionDidChange:(NSNotification *)note {
+// A reload clears and restores the selection, so the Quick Look panel and the preview pane are
+// told once the view has settled.
+- (void)selectionChanged {
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(showLooks) object:nil];
-    [self performSelector:@selector(showLooks) withObject:nil afterDelay:0];
+    [self performSelector:@selector(showLooks) withObject:nil afterDelay:0 inModes:@[NSRunLoopCommonModes]];
 }
+- (void)tableViewSelectionDidChange:(NSNotification *)note { [self selectionChanged]; }
+// The preview pane describes the selection: one item in full, several in sum, and the folder
+// on screen when nothing is selected. Nothing here reads a file on the main thread.
+- (void)showPane {
+    if (pane.hidden) return;
+    NSUInteger run = ++paneRun;
+    if (paneAsking) [QLThumbnailGenerator.sharedGenerator cancelRequest:paneAsking];
+    paneAsking = nil;
+    NSArray<NSDictionary *> *items = [self targets:nil];
+    paneFacts = [NSMutableArray array];
+    CGFloat side = pane.side;
+    NSString *name = nil;
+    NSImage *image = symbol(@"folder.fill", @"Folder", side * 0.55);
+    NSColor *tint = accentColor();
+    auto amount = [](long long bytes) {
+        return [NSByteCountFormatter stringFromByteCount:bytes countStyle:NSByteCountFormatterCountStyleFile];
+    };
+    if (items.count == 1) {
+        NSDictionary *item = items[0];
+        NSURL *url = item[@"URL"];
+        BOOL dir = [item[@"dir"] boolValue];
+        UTType *type = [UTType typeWithIdentifier:item[@"type"]];
+        name = item[@"Name"];
+        [paneFacts addObject:@[@"Kind", dir ? @"Folder" : type.localizedDescription ?: @"Document"]];
+        NSString *size = [self sizeText:item];
+        if (![size isEqual:@"—"]) [paneFacts addObject:@[@"Size", size]];
+        [paneFacts addObject:@[@"Modified", item[@"Modified"]]];
+        if (item[@"Where"]) [paneFacts addObject:@[@"Where", item[@"Where"]]];
+        if (!dir) {
+            image = fileIcon(item);
+            tint = nil;
+            if (![item[@"own"] boolValue])
+                paneAsking = picture(item, side, window.backingScaleFactor, ^(NSImage *made) {
+                    if (run == self->paneRun) self->pane.picture.image = made;
+                });
+        }
+        // The rest takes a look at the file itself.
+        BOOL drawn = [type conformsToType:UTTypeImage];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            NSDate *born = nil;
+            [url getResourceValue:&born forKey:NSURLCreationDateKey error:nullptr];
+            NSString *kind = nil, *pixels = nil;
+            [url getResourceValue:&kind forKey:NSURLLocalizedTypeDescriptionKey error:nullptr];
+            CGImageSourceRef source = drawn ? CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL) : NULL;
+            if (source) {
+                NSDictionary *about = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, NULL));
+                NSNumber *wide = numeric(about[(__bridge NSString *)kCGImagePropertyPixelWidth]);
+                NSNumber *tall = numeric(about[(__bridge NSString *)kCGImagePropertyPixelHeight]);
+                if (wide && tall) pixels = [NSString stringWithFormat:@"%@ × %@", wide, tall];
+                CFRelease(source);
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (run != self->paneRun) return;
+                if ([kind isKindOfClass:NSString.class] && kind.length) self->paneFacts[0] = @[@"Kind", kind];
+                if ([born isKindOfClass:NSDate.class])
+                    [self->paneFacts addObject:@[@"Created", [NSDateFormatter localizedStringFromDate:born
+                        dateStyle:NSDateFormatterMediumStyle timeStyle:NSDateFormatterShortStyle]]];
+                if (pixels) [self->paneFacts insertObject:@[@"Dimensions", pixels] atIndex:1];
+                [self->pane show:name facts:self->paneFacts];
+            });
+        });
+    } else if (items.count > 1) {
+        name = [NSString stringWithFormat:@"%lu items", (unsigned long)items.count];
+        long long sum = 0;
+        NSUInteger unknown = 0;
+        for (NSDictionary *item in items) {
+            NSNumber *held = holdsTree(item) ? [self weights][[item[@"URL"] path]] : item[@"bytes"];
+            if (held) sum += held.longLongValue;
+            else if (holdsTree(item)) unknown++;
+        }
+        [paneFacts addObject:@[@"Size", unknown ? [amount(sum) stringByAppendingString:@" without folders"] : amount(sum)]];
+        image = symbol(@"square.on.square", @"Several items", side * 0.5);
+        tint = NSColor.secondaryLabelColor;
+    } else {
+        name = nameOf(text(session.current().path));
+        [paneFacts addObject:@[@"Kind", @"Folder"]];
+        if (loaded) [paneFacts addObject:@[@"Contains", [NSString stringWithFormat:@"%lu %@", (unsigned long)all.count,
+                                                         all.count == 1 ? @"item" : @"items"]]];
+    }
+    pane.picture.image = image;
+    pane.picture.contentTintColor = tint;
+    [pane show:name facts:paneFacts];
+}
+// A double-click in the list. The icon view reports its own.
 - (void)doubleClick:(id)sender {
     NSEvent *event = NSApp.currentEvent;
     if (table.clickedRow >= 0) {
@@ -2105,11 +3226,37 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
 }
 - (void)hidden:(id)sender { [self flip:@"hidden"]; }
 - (void)bookmarksBar:(id)sender { [self flip:@"bookmarksBar"]; }
+- (void)previewPane:(id)sender { [self flip:@"previewPane"]; }
+- (void)folderSizes:(id)sender { [self flip:@"folderSizes"]; }
+// The View menu. An entry's tag is the view it shows, or the step it takes in icon size.
+- (void)showAs:(NSMenuItem *)sender {
+    [NSUserDefaults.standardUserDefaults setInteger:sender.tag forKey:@"view"];
+    [self applySettings];
+}
+- (void)resizeIcons:(NSMenuItem *)sender {
+    NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
+    [prefs setInteger:MAX(0, MIN(3, [prefs integerForKey:@"iconSize"] + sender.tag)) forKey:@"iconSize"];
+    [self applySettings];
+}
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
-    if (item.action == @selector(hidden:)) item.state = [prefs boolForKey:@"hidden"];
-    if (item.action == @selector(bookmarksBar:)) item.state = [prefs boolForKey:@"bookmarksBar"];
-    if (item.action == @selector(quickLook:))
+    SEL action = item.action;
+    if (action == @selector(hidden:)) item.state = [prefs boolForKey:@"hidden"];
+    if (action == @selector(bookmarksBar:)) item.state = [prefs boolForKey:@"bookmarksBar"];
+    if (action == @selector(previewPane:)) item.state = [prefs boolForKey:@"previewPane"];
+    if (action == @selector(folderSizes:)) item.state = [prefs boolForKey:@"folderSizes"];
+    if (action == @selector(showAs:)) item.state = item.tag == (icons ? 1 : 0);
+    if (action == @selector(sortFromMenu:)) item.state = [item.representedObject isEqual:sortKey];
+    if (action == @selector(resizeIcons:)) {
+        NSInteger next = [prefs integerForKey:@"iconSize"] + item.tag;
+        return icons && next >= 0 && next <= 3;
+    }
+    if (action == @selector(compressZip:) || action == @selector(compress7z:)) return [self targets:nil].count > 0;
+    if (action == @selector(extractItems:)) {
+        NSArray<NSDictionary *> *items = [self targets:nil];
+        return items.count > 0 && [self archivesIn:items].count == items.count;
+    }
+    if (action == @selector(quickLook:))
         return [self targets:nil].count > 0 ||
                (QLPreviewPanel.sharedPreviewPanelExists && QLPreviewPanel.sharedPreviewPanel.isVisible);
     return YES;
@@ -2129,18 +3276,60 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
                                     NSColor.systemPurpleColor, NSColor.systemPinkColor, NSColor.systemGrayColor];
     NSInteger accent = [prefs integerForKey:@"accent"];
     chosenAccent = accent >= 1 && accent <= (NSInteger)accents.count ? accents[accent - 1] : nil;
-    // The bookmarks bar gives its row to the list when hidden.
-    BOOL bar = [prefs boolForKey:@"bookmarksBar"];
+    // The list and the icon view share one place. Whichever shows takes over the selection.
+    BOOL nowIcons = [prefs integerForKey:@"view"] == 1;
+    NSIndexSet *kept = nowIcons != icons ? [self chosen] : nil;
+    BOOL focused = window.firstResponder == [self focus];
+    icons = nowIcons;
+    static const CGFloat sides[] = {48, 72, 108, 160};
+    iconSide = sides[MAX(0, MIN(3, [prefs integerForKey:@"iconSize"]))];
+    NSSize cell = NSMakeSize(MAX(iconSide + 24, 100), iconSide + 54);
+    NSCollectionViewFlowLayout *flow = (NSCollectionViewFlowLayout *)grid.collectionViewLayout;
+    if (!NSEqualSizes(flow.itemSize, cell)) flow.itemSize = cell;
+    // The bookmarks bar gives its row to the list when hidden. The preview pane takes its width
+    // from the list, so the window must be wide enough for both.
+    BOOL bar = [prefs boolForKey:@"bookmarksBar"], side = [prefs boolForKey:@"previewPane"];
+    window.contentMinSize = NSMakeSize(side ? 800 : 680, 420);
+    CGFloat narrow = window.contentMinSize.width - NSWidth(window.contentView.bounds);
+    if (narrow > 0) {
+        NSRect frame = window.frame;
+        frame.size.width += narrow;
+        [window setFrame:frame display:YES];
+    }
     NSRect bounds = window.contentView.bounds;
     CGFloat edge = NSHeight(bounds) - topInset - (bar ? 124 : 86) - 1;
+    CGFloat width = NSWidth(bounds) - (side ? kPaneWidth + 1 : 0);
     favorites.hidden = !bar;
     listRule.frame = NSMakeRect(0, edge, NSWidth(bounds), 1);
-    list.frame = NSMakeRect(0, 31, NSWidth(bounds), edge - 31);
+    list.frame = gridBox.frame = NSMakeRect(0, 31, width, edge - 31);
+    list.hidden = icons;
+    gridBox.hidden = !icons;
+    paneRule.frame = NSMakeRect(width, 31, 1, edge - 31);
+    pane.frame = NSMakeRect(width + 1, 31, kPaneWidth, edge - 31);
+    pane.hidden = paneRule.hidden = !side;
+    if (kept) {
+        [self reloadList];
+        if (kept.count) {
+            [self pick:kept];
+            [self scrollTo:kept.firstIndex];
+        }
+        if (focused) [window makeFirstResponder:[self focus]];
+    }
     for (NSControl *control in settings.contentView.subviews.firstObject.subviews) {
         if ([control isKindOfClass:NSPopUpButton.class])
             [(NSPopUpButton *)control selectItemAtIndex:[prefs integerForKey:control.identifier]];
         else if ([control isKindOfClass:NSButton.class])
             [(NSButton *)control setState:[prefs boolForKey:control.identifier]];
+    }
+    // Folder sizes start for the folder on screen as soon as they are wanted.
+    if (folderSizes != [prefs boolForKey:@"folderSizes"]) {
+        folderSizes = !folderSizes;
+        if (folderSizes) [self measure:all onlyNew:NO];
+        else [self stopMeasuring];
+        if ([sortKey isEqual:@"Size"] && all.count) {
+            all = sortRows(all, sortKey, sortUp, [self weights]);
+            [self filterRowsKeeping:YES];
+        }
     }
     BOOL reload = showHidden != [prefs boolForKey:@"hidden"];
     showHidden = [prefs boolForKey:@"hidden"];
@@ -2148,6 +3337,7 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
     else if (all) {
         [self drawStrips];
         [self redrawRows];
+        [self selectionChanged];
     }
 }
 - (void)changeSetting:(NSControl *)sender {
@@ -2164,9 +3354,9 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
             backing:NSBackingStoreBuffered defer:NO];
         [settings setReleasedWhenClosed:NO];
         settings.title = @"Leaf Settings";
-        NSGridView *grid = [NSGridView gridViewWithNumberOfColumns:2 rows:0];
-        grid.rowSpacing = 10;
-        grid.columnSpacing = 10;
+        NSGridView *form = [NSGridView gridViewWithNumberOfColumns:2 rows:0];
+        form.rowSpacing = 10;
+        form.columnSpacing = 10;
         auto choice = [&](NSString *label, NSString *key, NSArray<NSString *> *options) {
             NSPopUpButton *menu = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
             [menu addItemsWithTitles:options];
@@ -2174,26 +3364,29 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
             menu.target = self;
             menu.action = @selector(changeSetting:);
             [menu setAccessibilityLabel:label];
-            [grid addRowWithViews:@[[NSTextField labelWithString:[label stringByAppendingString:@":"]], menu]];
+            [form addRowWithViews:@[[NSTextField labelWithString:[label stringByAppendingString:@":"]], menu]];
         };
         auto toggle = [&](NSString *label, NSString *key) {
             NSButton *box = [NSButton checkboxWithTitle:label target:self action:@selector(changeSetting:)];
             box.identifier = key;
-            [grid addRowWithViews:@[NSGridCell.emptyContentView, box]];
+            [form addRowWithViews:@[NSGridCell.emptyContentView, box]];
         };
         choice(@"Appearance", @"appearance", @[@"Match System", @"Light", @"Dark"]);
         choice(@"Accent color", @"accent", @[@"Match System", @"Blue", @"Green", @"Orange", @"Purple", @"Pink", @"Graphite"]);
         choice(@"New tabs open", @"newTab", @[@"Home folder", @"Current folder"]);
+        choice(@"Show items as", @"view", @[@"List", @"Icons"]);
+        toggle(@"Show preview pane", @"previewPane");
+        toggle(@"Show folder sizes", @"folderSizes");
         toggle(@"Show bookmarks bar", @"bookmarksBar");
         toggle(@"Show hidden files", @"hidden");
         toggle(@"Double-click empty space to go up", @"emptyGoesUp");
         toggle(@"Ask before moving items to the Trash", @"confirmTrash");
-        [grid columnAtIndex:0].xPlacement = NSGridCellPlacementTrailing;
-        grid.rowAlignment = NSGridRowAlignmentFirstBaseline;
-        NSSize fit = grid.fittingSize;
+        [form columnAtIndex:0].xPlacement = NSGridCellPlacementTrailing;
+        form.rowAlignment = NSGridRowAlignmentFirstBaseline;
+        NSSize fit = form.fittingSize;
         [settings setContentSize:NSMakeSize(fit.width + 60, fit.height + 44)];
-        grid.frame = NSMakeRect(30, 22, fit.width, fit.height);
-        [settings.contentView addSubview:grid];
+        form.frame = NSMakeRect(30, 22, fit.width, fit.height);
+        [settings.contentView addSubview:form];
         [settings center];
         [self applySettings];
     }

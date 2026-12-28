@@ -14,11 +14,15 @@ The interface follows the Chrome-style tabs and bookmarks bar that [Clover](http
 
 - Tabs that keep their own history. Duplicate, reorder, close and reopen them.
 - A bookmarks bar for folders you use often. Drag a folder onto it or press ⌘D.
-- A list sorted by name, date or size, with a filter for the current folder. It follows changes made in other apps.
+- A list sorted by name, date or size, or an icon view with thumbnails in four sizes. Both follow changes made in other apps.
+- A preview pane with a large picture of the selected item and its details.
+- A filter for the current folder, and a search through all its subfolders.
+- Folder sizes in the Size column, if you turn them on.
+- Compress to ZIP or 7z, and extract ZIP, 7z and tar archives.
 - Quick Look previews with Space, and Open With to pick another app.
 - File icons by type. Type a few letters to jump to a name.
 - Copy, cut, paste, rename, new folder and Move to Trash, with undo and redo. Nothing is ever overwritten.
-- Progress for long copies, with a Stop button.
+- Progress for long copies and archives, with a Stop button.
 - Drag and drop between folders, tabs, Finder and other apps.
 - Light and dark appearance, accent colors and other settings under ⌘,.
 
@@ -119,6 +123,14 @@ PY
 
 ## Pictures
 
+Icon view with thumbnails and the preview pane:
+
+![Leaf showing a Pictures folder as icons with thumbnails, and a preview pane with details of the selected photo](docs/images/leaf-icons.png)
+
+A search through subfolders:
+
+![Leaf listing four search results with the folder each one lies in](docs/images/leaf-search.png)
+
 Dark appearance, sorted by date:
 
 ![Leaf in dark appearance with the list sorted by date](docs/images/leaf-dark.png)
@@ -142,16 +154,20 @@ This is an early version. The portable C++ tests run on Linux and macOS. Both ap
 | Switch tabs | Control-Tab / Control-Shift-Tab |
 | Open folder or file | Double-click, or select and press Return or ⌘↓ |
 | Open folder in another tab | Middle-click or ⌘-double-click |
-| Preview with Quick Look | Select items and press Space or ⌘Y. Up and Down move through the list while the preview is open. Space closes it |
-| Item menu | Right-click a file or folder for Open, Open With, Quick Look, Cut, Copy, Paste, Rename, Move to Trash, Show in Finder, Copy Path and Properties. Folders add Open in New Tab and Add to Bookmarks |
+| Preview with Quick Look | Select items and press Space or ⌘Y. The arrow keys move through the items while the preview is open. Space closes it |
+| Show the folder as a list or as icons | ⌘1 / ⌘2, or the View menu. ⌘+ and ⌘- change the icon size |
+| Show or hide the preview pane | ⇧⌘P. It shows a large picture, the kind, size and dates of the selected item, and the total size of several |
+| Item menu | Right-click a file or folder for Open, Open With, Quick Look, Cut, Copy, Paste, Rename, Move to Trash, Compress, Show in Finder, Copy Path and Properties. Folders add Open in New Tab and Add to Bookmarks. Archives add Extract |
+| Compress items | Select them, right-click and choose Compress to ZIP or Compress to 7z. The archive appears beside them. The File menu has the same commands |
+| Extract an archive | Right-click a ZIP, 7z or tar archive and choose Extract. It unpacks into a new folder beside the archive |
 | Folder menu | Right-click empty space below the list for New Folder, Paste, Reload, Show in Finder and Properties |
 | Select several items | ⌘-click or Shift-click. ⌘A selects all |
-| Jump to a name | Type its first letters while the list has focus |
+| Jump to a name | Type its first letters while the list or the icon view has focus |
 | Open with another app | Right-click one item and choose Open With. The usual app comes first. Other… picks any application |
 | Cut / copy / paste files | ⌘X / ⌘C / ⌘V while the list has focus. Paste goes into the current folder |
 | Move to Trash | ⌘⌫ |
-| Undo / redo a file change | ⌘Z / ⇧⌘Z while the list has focus. Covers copy, move, rename, new folder and Move to Trash |
-| Stop a long copy | The ✕ beside the progress bar at the right of the status bar |
+| Undo / redo a file change | ⌘Z / ⇧⌘Z while the list has focus. Covers copy, move, rename, new folder, Move to Trash, compress and extract |
+| Stop a long copy or archive job | The ✕ beside the progress bar at the right of the status bar |
 | Rename / new folder / properties | F2 / ⇧⌘N / ⌘I |
 | Close a tab | Middle-click its title or use its close button |
 | Reorder tabs or bookmarks | Drag a tab or a bookmark along its strip |
@@ -168,10 +184,13 @@ This is an early version. The portable C++ tests run on Linux and macOS. Both ap
 | Remove a bookmark | Right-click the bookmark and choose Remove Bookmark |
 | Scroll long strips | Swipe horizontally or use Shift and the mouse wheel |
 | Filter names in the current folder | ⌘F. Escape clears the filter |
-| Sort the list | Click the Name, Modified or Size header. Click it again to reverse the order. Folders stay above files |
+| Search the subfolders too | Type in the filter and press Return, or press ⇧⌘F. The Where column says which folder each result lies in. Escape returns to the folder |
+| Go to the folder of a search result | Right-click the result and choose Open Enclosing Folder |
+| Sort the items | Click the Name, Modified or Size header, or choose View → Sort By. Choose the same order again to reverse it. Folders stay above files |
+| Show folder sizes | View → Show Folder Sizes. Folders are added up in the background and the Size column fills in |
 | Show hidden files / reload | ⇧⌘. / ⌘R. The list also updates by itself when the folder changes |
 | Show or hide the bookmarks bar | ⇧⌘B |
-| Settings | ⌘, for appearance, accent color, where new tabs open, the bookmarks bar, hidden files, double-click to go up and a Trash confirmation |
+| Settings | ⌘, for appearance, accent color, where new tabs open, list or icons, the preview pane, folder sizes, the bookmarks bar, hidden files, double-click to go up and a Trash confirmation |
 | Reveal selected item or current folder in Finder | ⇧⌘R |
 | Quit and keep current tabs | ⌘Q |
 
@@ -183,10 +202,13 @@ This is an early version. The portable C++ tests run on Linux and macOS. Both ap
 - Copies and cuts use the system clipboard, so they paste in Finder and Finder copies paste in Leaf. A cut moves the items when you paste. Copying anything else first cancels it.
 - File work runs in the background, one job at a time. A job that takes more than a moment shows its progress in the status bar. A copy counts bytes and can be stopped part way. Finished items stay. A half-written file is discarded and a half-copied folder goes to the Trash. A move to another volume counts items and stops between them. Quitting during a job asks first.
 - Opening a file or an application hands it to macOS. Only open items you trust.
-- Files show the icon of their type and applications show their own. Folders keep Leaf's folder symbol in the accent color. Custom icons on single files and image thumbnails are not shown.
+- Files show the icon of their type and applications show their own. Folders keep Leaf's folder symbol in the accent color. Custom icons on single files are not shown. The icon view and the preview pane also ask Quick Look for a thumbnail of each file, which reads the file. The list never does.
+- Folder sizes are off until you choose View → Show Folder Sizes. Adding up a folder reads every folder below it. That can take a while on a large folder or a network share, and macOS may ask for access to folders such as Documents or Downloads when you view your home folder. A size that is already known stays on screen while it is checked again. A folder that changes is added up again, though not more often than every few seconds. Under Size, folders are then ordered by what they hold.
+- A search looks at names only, below the folder on screen. Hidden items follow the hidden files setting and the insides of applications and other packages are skipped. It shows the first 5,000 matches. The results are a picture of the moment the search ran. They are gathered again after you change a file from the results.
+- Archives are read and written by `bsdtar`, which is part of macOS. Leaf can create ZIP and 7z and extract ZIP, 7z, tar, tar.gz, tar.bz2 and tar.xz. An archive is created under a free name and never replaces a file. It leaves out `.DS_Store` files and Mac-only metadata, so it opens cleanly on other systems. Extracting always makes a new folder named after the archive. Entries that point outside that folder are refused and the archive counts as failed. A failed or stopped job leaves nothing half done behind. Its output goes to the Trash. Files from an archive that macOS marked as downloaded carry the same mark, so an app inside still gets the usual first-open check. Password-protected archives are not supported.
 - Open folder paths, active tab and bookmarks are kept as plain paths in local preferences under `local.leaf.browser`. These may include network share names. The window position and your settings are saved there too. The first launch adds bookmarks for Home, Desktop, Documents, Downloads and /Volumes. History and the last 30 closed tabs last only for this run. Closing the last tab quits and retains that location for the next launch.
 - Leaf lists folders you choose and may trigger macOS folder access prompts. It does not require Accessibility or Full Disk Access. A denied or missing folder stays in its tab. Navigate back or reconnect the drive and reload.
-- Connect SMB shares in Finder first. Browse them through /Volumes. The filter searches the current listing only.
+- Connect SMB shares in Finder first. Browse them through /Volumes.
 - The list follows the folder on screen. Items added, removed or renamed elsewhere appear within a moment, and the selection, filter and scroll position stay put. Changes made on a network share by another computer may not be reported. Reload with ⌘R to see them.
 - Tabs shrink as more open and the strip scrolls once they reach their minimum width. Dates and sizes follow your macOS language and region settings.
 - Tab pinning, dragging a tab out into its own window, nested bookmarks and a Windows interface are outside this first prototype. Leaf takes over folder opens only if you change the system settings described above.
@@ -203,7 +225,7 @@ This is an early version. The portable C++ tests run on Linux and macOS. Both ap
 
 - `Core/Names.hpp` holds the portable naming rules for rename, paste and new folders.
 - `Core/Session.hpp` contains the portable C++17 model for tab history, selection, duplication, reordering, closed tabs and ordered bookmarks. Paths are opaque UTF-8 strings.
-- `Mac/Leaf.mm` uses Objective-C++ to connect the model directly to native AppKit controls and Foundation file APIs. Background listing results are discarded if a newer navigation has started.
+- `Mac/Leaf.mm` uses Objective-C++ to connect the model directly to native AppKit controls and Foundation file APIs. Background listing results are discarded if a newer navigation has started. Archives go through the system's `bsdtar` and thumbnails come from Quick Look.
 - `Mac/Icon.mm` draws the app icon. The build script runs it and packs the result into the bundle.
 - `Mac/Info.plist` declares the optional folder service. The build script strips this key by default.
 - `docs/images` holds the pictures used in this README.

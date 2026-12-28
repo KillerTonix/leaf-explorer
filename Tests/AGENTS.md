@@ -15,7 +15,7 @@ Expect exit status zero and `Leaf core tests passed (including 30,000 random act
 - Add focused regression cases before the randomized loop. Reproduce the failure on the old implementation and rerun after the change.
 - Keep assertions enabled. Some current assertions also perform model actions. Store new action results in variables before asserting when later steps depend on them.
 - The loop uses seed 19 and checks the active index and path after each action. For a random failure, record the compiler, iteration and action sequence. Reduce it to an explicit regression test.
-- File operations change real files. Exercise them only inside the temporary fixture and never on the user's folders.
+- File operations change real files. Exercise them only inside the temporary fixture and never on the user's folders. Trash and undo checks belong on a test volume, because items trashed on the startup volume land in the user's own Trash.
 - Use synthetic paths for Unicode, spaces, drive letters and UNC shares. These tests exercise string handling. They do not establish Windows or network compatibility.
 
 ## Mac interaction checks
@@ -57,7 +57,7 @@ Paste the printed path into Leaf with ⌘L and press Return. Choose checks relev
 | Duplicate a tab that has history with ⌘K, then press ⌘[ in the copy | The copy opens to the right and becomes active. The original keeps its folder. |
 | Double-click the empty area below the rows, then double-click a column header | The first goes up one folder. The header does nothing. |
 | Open three tabs. Press Control-Tab, then Control-Shift-Tab | Selection moves right, then back left, wrapping at the ends. |
-| Right-click Folder A, `Example.txt` and the empty area below the rows | Folder and file menus offer Open, Cut, Copy, Paste, Rename, Move to Trash, Show in Finder, Copy Path and Properties. The folder adds Open in New Tab and Add to Bookmarks. Empty space offers New Folder, Paste, Reload, Show in Finder and Properties. |
+| Right-click Folder A, `Example.txt` and the empty area below the rows | Folder and file menus offer Open, Cut, Copy, Paste, Rename, Move to Trash, Compress to ZIP, Compress to 7z, Show in Finder, Copy Path and Properties. The folder adds Open in New Tab and Add to Bookmarks. Empty space offers New Folder, Paste, Reload, Show in Finder and Properties. |
 | Copy `Example.txt` and paste twice in the same folder | `Example copy.txt` and `Example copy 2.txt` appear. The original is unchanged. |
 | Cut `Example.txt`, open Folder A and paste | The cut row dims. The file moves into Folder A and leaves the fixture root. |
 | Copy Folder A, open it and paste | A warning says it cannot be placed inside itself. Nothing is created. |
@@ -75,6 +75,17 @@ Paste the printed path into Leaf with ⌘L and press Return. Choose checks relev
 | Bookmark Folder A, open a second tab and quit with ⌘Q. Launch the same build again. | Both tabs, their order, the active tab and the bookmark survive. Closed-tab history resets. |
 | Enter a nonexistent child path, then use ⌘[ | An error appears. Back restores the previous folder and its listing. |
 | Start loading a slow folder if available, then switch to the fixture | The older listing or error cannot replace the fixture when it finishes. |
+| Press ⌘2, then ⌘+ and ⌘- several times, then ⌘1 | The folder shows as icons. Pictures, PDFs and text files get thumbnails. Folders keep the folder symbol. The size stops at the smallest and largest of four steps. The selection survives each switch and the choice survives a restart. |
+| In the icon view, repeat the checks for opening, Backspace, type to select, Space, the right-click menus, middle-click, rename, Trash, undo and dropping on a folder | Each behaves as in the list. The arrow keys move through the tiles. Right at the last tile stays there. |
+| Press ⇧⌘P. Select nothing, one picture, one folder and then several items | The pane shows the open folder with its item count, then a large picture with kind, dimensions, size and dates, then the folder, then the count and total size. A narrow window widens to keep the list usable. |
+| Choose View → Show Folder Sizes. Sort by Size. In Terminal, add a large file inside a fixture folder. Turn the setting off | Folder rows show … and then a size. Folders are ordered by size. The changed folder's size and position follow within seconds. Turning it off shows — again and folders return to name order. |
+| Type part of a name that occurs in subfolders and press Return. Sort by Modified. Right-click a result and choose Open Enclosing Folder. Repeat the search and press Escape | Results from all levels appear with a Where column, and the status bar counts them. Hidden items follow the hidden files setting. The result's folder opens with the item selected. Escape returns to the folder listing. |
+| From search results, rename one item and trash another. Press ⌘Z twice | The results are gathered again after each change and after each undo. |
+| On a test volume, select a folder and a file and choose Compress to ZIP, then Compress to 7z. Compress a single file. Press ⌘Z | `Archive.zip` and `Archive.7z` appear beside the items. The single file's archive takes its name. A second run picks a free name. The archive holds no `.DS_Store` or `._` entries. Undo moves the archive to that volume's Trash. |
+| Extract a ZIP, a 7z and a tar.gz, one of them twice. Press ⌘Z | Each unpacks into a new folder named after the archive. The second run picks a free name. Undo moves the folder to the Trash. |
+| Extract an archive with an entry named `../x`, one with a password and a file that is no archive | Each is reported in a sheet. Nothing appears outside the new folder, and the partial folder is in the Trash. |
+| Mark a ZIP with `xattr -w com.apple.quarantine "0081;00000000;Test;" file.zip` and extract it | `xattr -r` shows the same mark on the new folder and every item in it. |
+| Compress a folder of several hundred megabytes to 7z and press the ✕ | A sheet reports the stop. The partial archive is in the Trash and Undo does not offer Compress. |
 | Resize the window with many tabs in light and dark modes | Tabs shrink, then the strip scrolls. The selected tab stays reachable. The Name column narrows while Modified and Size stay visible. |
 
 For Finder changes, check the service with Leaf stopped and already running. See the [Finder steps](../Mac/AGENTS.md#optional-finder-service). Remove only test bookmarks and tabs you added. Clean up the generated fixture after leaving it. Preserve unrelated files and preferences.
