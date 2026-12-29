@@ -241,6 +241,29 @@ static NSString *copyItem(NSURL *source, NSURL *target, Job *job) {
     if (!result) return nil;
     return run.why ?: [NSString stringWithFormat:@"“%@” could not be copied. %s.", source.lastPathComponent, strerror(reason)];
 }
+// Reads an item the way Finder does: the apps that present it get to finish with it first and
+// hold off while the block runs. A file copied in a remote desktop session is an empty
+// placeholder until its app is asked this way. Returns nil when the block ran. Stopping the
+// job ends the wait.
+static NSString *readSettled(NSURL *source, Job *job, void (^block)(NSURL *)) {
+    NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+    dispatch_source_t watch = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                                     dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    dispatch_source_set_timer(watch, DISPATCH_TIME_NOW, NSEC_PER_SEC / 10, NSEC_PER_SEC / 50);
+    dispatch_source_set_event_handler(watch, ^{
+        if (job->stop) [coordinator cancel];
+    });
+    dispatch_resume(watch);
+    NSError *error = nil;
+    [coordinator coordinateReadingItemAtURL:source options:NSFileCoordinatorReadingWithoutChanges error:&error
+                                 byAccessor:^(NSURL *settled) {
+        dispatch_source_cancel(watch);
+        block(settled);
+    }];
+    dispatch_source_cancel(watch);
+    if (!error) return nil;
+    return [NSString stringWithFormat:@"“%@” could not be copied. %@", source.lastPathComponent, error.localizedDescription];
+}
 // Runs steps and returns the steps that reverse the ones that worked. A step never writes over
 // an existing item. Steps not reached because the job was stopped come back in `left`.
 static NSArray<Step *> *perform(NSArray<Step *> *steps, Job *job, NSMutableArray<NSString *> *problems,
@@ -2782,9 +2805,12 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
         NSMutableArray<NSNumber *> *lengths = [NSMutableArray array];
         if (!moving) {
             long long sum = 0;
+            // A placeholder has no size until its app has filled it, so sizing waits for that too.
             for (NSURL *source in sources) {
-                [lengths addObject:@(bytesIn(source, job->stop))];
-                sum += lengths.lastObject.longLongValue;
+                __block long long length = 0;
+                readSettled(source, job, ^(NSURL *settled) { length = bytesIn(settled, job->stop); });
+                [lengths addObject:@(length)];
+                sum += length;
             }
             job->total = sum;
             job->sized = true;
@@ -2806,8 +2832,10 @@ static void folderChanged(ConstFSEventStreamRef, void *info, size_t count, void 
             else {
                 target = freeURL(folder, from.lastPathComponent, isFolder, !moving);
                 NSError *error = nil;
-                if (!moving) why = copyItem(source, target, job);
-                else if (![files moveItemAtURL:source toURL:target error:&error]) why = error.localizedDescription;
+                if (!moving) {
+                    __block NSString *failed = nil;
+                    why = readSettled(source, job, ^(NSURL *settled) { failed = copyItem(settled, target, job); }) ?: failed;
+                } else if (![files moveItemAtURL:source toURL:target error:&error]) why = error.localizedDescription;
             }
             finished += size;
             if (!moving) job->done = finished;

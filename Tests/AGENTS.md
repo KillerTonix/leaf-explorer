@@ -59,6 +59,7 @@ Paste the printed path into Leaf with ⌘L and press Return. Choose checks relev
 | Open three tabs. Press Control-Tab, then Control-Shift-Tab | Selection moves right, then back left, wrapping at the ends. |
 | Right-click Folder A, `Example.txt` and the empty area below the rows | Folder and file menus offer Open, Cut, Copy, Paste, Rename, Move to Trash, Compress to ZIP, Compress to 7z, Show in Finder, Copy Path and Properties. The folder adds Open in New Tab and Add to Bookmarks. Empty space offers New Folder, Paste, Reload, Show in Finder and Properties. |
 | Copy `Example.txt` and paste twice in the same folder | `Example copy.txt` and `Example copy 2.txt` appear. The original is unchanged. |
+| Copy a file in a remote desktop session such as Windows App and paste it in Leaf. Repeat with a large file and press the ✕ while it says Preparing | The pasted file has the size and contents of the remote one, never zero bytes. Stopping creates nothing. |
 | Cut `Example.txt`, open Folder A and paste | The cut row dims. The file moves into Folder A and leaves the fixture root. |
 | Copy Folder A, open it and paste | A warning says it cannot be placed inside itself. Nothing is created. |
 | Rename `Example.txt` to an existing name, then to `a/b`, then to a free name | The first two are refused with a warning. The third renames and selects the item. |
